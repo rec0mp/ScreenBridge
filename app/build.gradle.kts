@@ -1,15 +1,66 @@
+import java.util.Base64
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.kotlin.serialization)
 }
 
+abstract class EnsureDebugKeystoreTask : DefaultTask() {
+  @get:InputFile
+  @get:Optional
+  abstract val base64KeystoreFile: RegularFileProperty
+
+  @get:OutputFile
+  abstract val targetKeystoreFile: RegularFileProperty
+
+  @get:Inject
+  abstract val execOperations: ExecOperations
+
+  @TaskAction
+  fun ensureKeystore() {
+    val target = targetKeystoreFile.get().asFile
+    if (target.exists()) return
+    target.parentFile?.mkdirs()
+
+    val b64File = base64KeystoreFile.orNull?.asFile
+    if (b64File != null && b64File.exists()) {
+      val decoded = Base64.getMimeDecoder().decode(b64File.readText().trim())
+      target.writeBytes(decoded)
+    } else {
+      execOperations.exec {
+        commandLine(
+          "keytool",
+          "-genkeypair",
+          "-v",
+          "-keystore",
+          target.absolutePath,
+          "-storepass",
+          "android",
+          "-alias",
+          "androiddebugkey",
+          "-keypass",
+          "android",
+          "-keyalg",
+          "RSA",
+          "-keysize",
+          "2048",
+          "-validity",
+          "10000",
+          "-dname",
+          "CN=Android Debug,O=Android,C=US",
+        )
+      }
+    }
+  }
+}
+
 android {
-  namespace = "com.example"
+  namespace = "com.rec0mp.screenbridge"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.screenbridge.kxmpzq"
+    applicationId = "com.rec0mp.screenbridge"
     minSdk = 24
     targetSdk = 36
     versionCode = 1
@@ -64,6 +115,21 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+}
+
+val ensureDebugKeystore by
+  tasks.registering(EnsureDebugKeystoreTask::class) {
+    val keystoreFile = rootProject.layout.projectDirectory.file("debug.keystore")
+    val b64File = rootProject.layout.projectDirectory.file("debug.keystore.base64")
+    if (b64File.asFile.exists()) {
+      base64KeystoreFile.set(b64File)
+    }
+    targetKeystoreFile.set(keystoreFile)
+    onlyIf { !keystoreFile.asFile.exists() }
+  }
+
+tasks.matching { it.name == "preBuild" || it.name == "validateSigningDebug" }.configureEach {
+  dependsOn(ensureDebugKeystore)
 }
 
 dependencies {
