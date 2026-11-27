@@ -24,6 +24,58 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Configure Persistent APK Signing
+        id: signing
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ] && [ -n "$SIGNING_STORE_PASSWORD" ] && [ -n "$SIGNING_KEY_ALIAS" ] && [ -n "$SIGNING_KEY_PASSWORD" ]; then
+            echo "Restoring persistent signing identity from GitHub Secrets..."
+            echo "$SIGNING_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > raw-signing.keystore
+            rm -f my-upload-key.jks debug.keystore
+
+            keytool -importkeystore \
+              -noprompt \
+              -srckeystore raw-signing.keystore \
+              -srcstorepass "$SIGNING_STORE_PASSWORD" \
+              -srcalias "$SIGNING_KEY_ALIAS" \
+              -srckeypass "$SIGNING_KEY_PASSWORD" \
+              -destkeystore my-upload-key.jks \
+              -deststoretype JKS \
+              -deststorepass "$SIGNING_STORE_PASSWORD" \
+              -destalias upload \
+              -destkeypass "$SIGNING_KEY_PASSWORD"
+
+            keytool -importkeystore \
+              -noprompt \
+              -srckeystore raw-signing.keystore \
+              -srcstorepass "$SIGNING_STORE_PASSWORD" \
+              -srcalias "$SIGNING_KEY_ALIAS" \
+              -srckeypass "$SIGNING_KEY_PASSWORD" \
+              -destkeystore debug.keystore \
+              -deststoretype PKCS12 \
+              -deststorepass android \
+              -destalias androiddebugkey \
+              -destkeypass android
+
+            rm -f raw-signing.keystore
+
+            echo "::add-mask::$SIGNING_STORE_PASSWORD"
+            echo "::add-mask::$SIGNING_KEY_PASSWORD"
+            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
+            {
+              echo "STORE_PASSWORD=$SIGNING_STORE_PASSWORD"
+              echo "KEY_PASSWORD=$SIGNING_KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "persistent=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Persistent signing secrets (SIGNING_KEYSTORE_BASE64, SIGNING_STORE_PASSWORD, SIGNING_KEY_ALIAS, SIGNING_KEY_PASSWORD) are not set. Building debug APK with repository debug.keystore.base64 or ephemeral debug keystore."
+            echo "persistent=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -53,16 +105,78 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew --no-daemon clean :app:assembleDebug
 
+      - name: Build Release APK (Persistent Signing)
+        if: steps.signing.outputs.persistent == 'true'
+        run: ./gradlew --no-daemon :app:assembleRelease
+
       - name: Run Unit Tests
         run: ./gradlew --no-daemon :app:testDebugUnitTest
 
-      - name: Verify Generated APK
+      - name: Verify Generated APK & Signing Certificate
         run: |
+          apk_sha256() {
+            local apk="$1"
+            local apksigner_bin
+            apksigner_bin="$(find "${ANDROID_HOME:-/opt/android/sdk}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$apksigner_bin" ]; then
+              "$apksigner_bin" verify --print-certs "$apk" | awk -F'SHA-256 digest:' '/SHA-256 digest:/{print $2; exit}' | tr -d '[:space:]'
+              return 0
+            fi
+            python3 - "$apk" << 'PY'
+          import hashlib, struct, sys
+          data = open(sys.argv[1], "rb").read()
+          eocd = data.rfind(b"PK\x05\x06")
+          if eocd < 0:
+              sys.exit(1)
+          cd_off = struct.unpack_from("<I", data, eocd + 16)[0]
+          if data[cd_off - 16:cd_off] != b"APK Sig Block 42":
+              sys.exit(1)
+          blk_size = struct.unpack_from("<Q", data, cd_off - 24)[0]
+          pos, end = cd_off - blk_size, cd_off - 24
+          while pos < end:
+              plen = struct.unpack_from("<Q", data, pos)[0]
+              pid = struct.unpack_from("<I", data, pos + 8)[0]
+              if pid in (0x7109871a, 0xf05368c0):
+                  val = data[pos + 12:pos + 8 + plen]
+                  sd_len = struct.unpack_from("<I", val, 8)[0]
+                  sd = val[12:12 + sd_len]
+                  dig_len = struct.unpack_from("<I", sd, 0)[0]
+                  c_len = struct.unpack_from("<I", sd, 4 + dig_len + 4)[0]
+                  cert = sd[4 + dig_len + 8:4 + dig_len + 8 + c_len]
+                  print(hashlib.sha256(cert).hexdigest())
+                  sys.exit(0)
+              pos += 8 + plen
+          sys.exit(1)
+          PY
+          }
+
           if [ ! -f app/build/outputs/apk/debug/app-debug.apk ]; then
             echo "::error::Expected APK not found at app/build/outputs/apk/debug/app-debug.apk"
             exit 1
           fi
           ls -lh app/build/outputs/apk/debug/app-debug.apk
+          DEBUG_CERT_SHA256="$(apk_sha256 app/build/outputs/apk/debug/app-debug.apk)"
+          echo "Debug APK SHA-256: $DEBUG_CERT_SHA256"
+          echo "DEBUG_CERT_SHA256=$DEBUG_CERT_SHA256" >> "$GITHUB_ENV"
+          if [ -z "$DEBUG_CERT_SHA256" ]; then
+            echo "::error::Unable to verify Debug APK signing certificate!"
+            exit 1
+          fi
+
+          if [ "${{ steps.signing.outputs.persistent }}" = "true" ]; then
+            if [ ! -f app/build/outputs/apk/release/app-release.apk ]; then
+              echo "::error::Expected release APK not found at app/build/outputs/apk/release/app-release.apk"
+              exit 1
+            fi
+            ls -lh app/build/outputs/apk/release/app-release.apk
+            RELEASE_CERT_SHA256="$(apk_sha256 app/build/outputs/apk/release/app-release.apk)"
+            echo "Release APK SHA-256: $RELEASE_CERT_SHA256"
+            echo "RELEASE_CERT_SHA256=$RELEASE_CERT_SHA256" >> "$GITHUB_ENV"
+            if [ "$DEBUG_CERT_SHA256" != "$RELEASE_CERT_SHA256" ]; then
+              echo "::error::Debug and Release APK signing certificates do not match!"
+              exit 1
+            fi
+          fi
 
       - name: Upload Test Reports on Failure
         if: failure()
@@ -79,13 +193,17 @@ jobs:
         if: always()
         run: |
           {
-            echo "## ScreenBridge Debug Build"
+            echo "## ScreenBridge Build Summary"
             echo "- **Application ID:** \`com.rec0mp.screenbridge\`"
+            echo "- **Persistent Signing Secrets:** \`${{ steps.signing.outputs.persistent }}\`"
             echo "- **Workflow Status:** \`${{ job.status }}\`"
             if [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
-              echo "- **APK Output:** \`app/build/outputs/apk/debug/app-debug.apk\` ($(du -h app/build/outputs/apk/debug/app-debug.apk | cut -f1))"
+              echo "- **Debug APK:** \`app/build/outputs/apk/debug/app-debug.apk\` ($(du -h app/build/outputs/apk/debug/app-debug.apk | cut -f1)) • SHA-256: \`${DEBUG_CERT_SHA256:-unavailable}\`"
             else
-              echo "- **APK Output:** Not produced (inspect Build Debug APK / Run Unit Tests logs)"
+              echo "- **Debug APK:** Not produced (inspect Build Debug APK / Run Unit Tests logs)"
+            fi
+            if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+              echo "- **Release APK:** \`app/build/outputs/apk/release/app-release.apk\` ($(du -h app/build/outputs/apk/release/app-release.apk | cut -f1)) • SHA-256: \`${RELEASE_CERT_SHA256:-unavailable}\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -94,5 +212,14 @@ jobs:
         with:
           name: ScreenBridge-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload Release APK Artifact
+        if: steps.signing.outputs.persistent == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenBridge-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
           retention-days: 14
           if-no-files-found: error

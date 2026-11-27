@@ -357,4 +357,11 @@ class ExampleUnitTest {
     val videoLine = reordered.split("\r\n").first { it.startsWith("m=video ") }
     assertEquals("m=video 9 UDP/TLS/RTP/SAVPF 102 103 96 97 98 99", videoLine)
   }
+
+  @Test
+  fun `applicationId and incremented version metadata remain consistent`() {
+    assertEquals("com.rec0mp.screenbridge", BuildConfig.APPLICATION_ID)
+    assertTrue(BuildConfig.VERSION_CODE >= 2)
+    assertEquals("1.1", BuildConfig.VERSION_NAME)
+  }
 }

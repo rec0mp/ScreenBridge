@@ -3,6 +3,11 @@ package com.rec0mp.screenbridge.ui.screens.receiver
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
+import android.os.OutcomeReceiver
+import android.util.Log
+import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -14,7 +19,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,6 +29,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DesktopWindows
@@ -54,6 +62,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -62,6 +71,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rec0mp.screenbridge.core.model.ConnectionState
 import com.rec0mp.screenbridge.core.model.StreamStats
@@ -106,26 +118,38 @@ fun ReceiverScreen(
     viewModel.exitFullscreen()
   }
 
-  DisposableEffect(uiState.isFullscreen, view, activity) {
+  val lifecycleOwner = LocalLifecycleOwner.current
+
+  DisposableEffect(uiState.isFullscreen, view, activity, lifecycleOwner) {
     onFullscreenChanged(uiState.isFullscreen)
-    val window = activity?.window
-    if (window != null) {
-      val controller = WindowCompat.getInsetsController(window, view)
-      controller.systemBarsBehavior =
-        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-      if (uiState.isFullscreen) {
-        controller.hide(WindowInsetsCompat.Type.systemBars())
-      } else {
-        controller.show(WindowInsetsCompat.Type.systemBars())
+    applyReceiverFullscreenSystemUi(activity = activity, view = view, isFullscreen = uiState.isFullscreen)
+
+    val focusListener =
+      ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+        if (hasFocus && uiState.isFullscreen) {
+          applyReceiverFullscreenSystemUi(activity = activity, view = view, isFullscreen = true)
+        }
       }
+    val lifecycleObserver =
+      LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_RESUME && uiState.isFullscreen) {
+          applyReceiverFullscreenSystemUi(activity = activity, view = view, isFullscreen = true)
+        }
+      }
+
+    val observerTree = view.viewTreeObserver
+    if (observerTree.isAlive) {
+      observerTree.addOnWindowFocusChangeListener(focusListener)
     }
+    lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+
     onDispose {
-      onFullscreenChanged(false)
-      val disposeWindow = activity?.window
-      if (disposeWindow != null) {
-        WindowCompat.getInsetsController(disposeWindow, view)
-          .show(WindowInsetsCompat.Type.systemBars())
+      if (observerTree.isAlive) {
+        observerTree.removeOnWindowFocusChangeListener(focusListener)
       }
+      lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+      onFullscreenChanged(false)
+      applyReceiverFullscreenSystemUi(activity = activity, view = view, isFullscreen = false)
     }
   }
 
@@ -439,9 +463,9 @@ private fun StreamViewportSurface(
 
   Surface(
     modifier = modifier.testTag("receiver_viewport_surface"),
-    shape = MaterialTheme.shapes.large,
+    shape = if (envInfo.isFullscreen) RectangleShape else MaterialTheme.shapes.large,
     color = ObsidianBg,
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    border = if (envInfo.isFullscreen) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
   ) {
     Box(modifier = Modifier.fillMaxSize()) {
       if (remoteVideoTrack != null) {
@@ -524,6 +548,10 @@ private fun StreamViewportSurface(
         onClick = onToggleFullscreen,
         modifier =
           Modifier.align(Alignment.TopEnd)
+            .then(
+              if (envInfo.isFullscreen) Modifier.windowInsetsPadding(WindowInsets.displayCutout)
+              else Modifier,
+            )
             .padding(12.dp)
             .size(48.dp)
             .testTag("receiver_fullscreen_button"),
@@ -553,6 +581,51 @@ private data class ViewportRenderParams(
   val onToggleFullscreen: () -> Unit,
   val modifier: Modifier,
 )
+
+private fun applyReceiverFullscreenSystemUi(
+  activity: Activity?,
+  view: View,
+  isFullscreen: Boolean,
+) {
+  val window = activity?.window ?: return
+  val controller = WindowCompat.getInsetsController(window, view)
+  controller.systemBarsBehavior =
+    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+
+  val immersiveTypes =
+    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.captionBar()
+  if (isFullscreen) {
+    controller.hide(immersiveTypes)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+      val modeRequest =
+        object : OutcomeReceiver<Void, Throwable> {
+          override fun onResult(result: Void?) = Unit
+
+          override fun onError(error: Throwable) {
+            Log.d("ScreenBridge", "Desktop fullscreen request ignored: ${error.message}")
+          }
+        }
+      runCatching {
+        activity.requestFullscreenMode(Activity.FULLSCREEN_MODE_REQUEST_ENTER, modeRequest)
+      }
+    }
+  } else {
+    controller.show(immersiveTypes)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+      val exitRequest =
+        object : OutcomeReceiver<Void, Throwable> {
+          override fun onResult(result: Void?) = Unit
+
+          override fun onError(error: Throwable) {
+            Log.d("ScreenBridge", "Desktop fullscreen exit ignored: ${error.message}")
+          }
+        }
+      runCatching {
+        activity.requestFullscreenMode(Activity.FULLSCREEN_MODE_REQUEST_EXIT, exitRequest)
+      }
+    }
+  }
+}
 
 private tailrec fun Context.findActivity(): Activity? =
   when (this) {
