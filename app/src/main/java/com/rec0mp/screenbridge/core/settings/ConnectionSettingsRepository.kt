@@ -23,6 +23,10 @@ interface ConnectionSettingsRepository {
 
   suspend fun updateHardwareH264Preferred(enabled: Boolean)
 
+  suspend fun updateAdaptiveFallbackEnabled(enabled: Boolean)
+
+  suspend fun updateUseStunFallback(enabled: Boolean)
+
   suspend fun updateCaptureInternalAudio(enabled: Boolean)
 
   suspend fun updateAutoFullscreenInDex(enabled: Boolean)

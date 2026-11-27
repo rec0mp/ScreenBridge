@@ -2,25 +2,23 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Network & Local Wi-Fi LAN / Wi-Fi Direct Discovery -->
+    <!-- Network & Local Wi-Fi LAN / mDNS Discovery -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- Android 13+ (API 33+) Wi-Fi Direct & local peer discovery without location -->
+    <!-- Android 13+ (API 33+) local Wi-Fi device discovery without location -->
     <uses-permission
         android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="33" />
 
-    <!-- Wi-Fi Direct discovery on Android 12 and lower (e.g., Samsung Galaxy S10) -->
+    <!-- Local discovery compatibility on Android 12 and lower (Samsung Galaxy S10) -->
     <uses-permission
         android:name="android.permission.ACCESS_FINE_LOCATION"
         android:maxSdkVersion="32" />
-
-    <!-- Internal audio capture (AudioPlaybackCapture API 29+) -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- Foreground service for MediaProjection screen capture -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -28,6 +26,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
+        android:name=".ScreenBridgeApplication"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -61,7 +60,7 @@
         </activity>
 
         <service
-            android:name=".feature.media.capture.ScreenCaptureForegroundService"
+            android:name=".feature.media.capture.ScreenCaptureService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
     </application>

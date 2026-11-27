@@ -12,11 +12,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Construction
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.HourglassTop
+import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -31,11 +36,17 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.rec0mp.screenbridge.core.model.ConnectionState
 import com.rec0mp.screenbridge.core.model.ImplementationPhase
 import com.rec0mp.screenbridge.core.model.ModuleArchitectureStatus
-import com.rec0mp.screenbridge.core.model.PipelineActionResult
+import com.rec0mp.screenbridge.ui.theme.BridgeIndigo
+import com.rec0mp.screenbridge.ui.theme.BridgeIndigoContainer
+import com.rec0mp.screenbridge.ui.theme.ElectricCyan
+import com.rec0mp.screenbridge.ui.theme.ElectricCyanContainer
 import com.rec0mp.screenbridge.ui.theme.SignalAmber
 import com.rec0mp.screenbridge.ui.theme.SignalAmberContainer
+import com.rec0mp.screenbridge.ui.theme.SignalCoral
+import com.rec0mp.screenbridge.ui.theme.SignalCoralContainer
 import com.rec0mp.screenbridge.ui.theme.SignalEmerald
 import com.rec0mp.screenbridge.ui.theme.SignalEmeraldContainer
 
@@ -80,6 +91,102 @@ fun PhaseStatusBadge(
         color = contentColor,
         maxLines = 1,
       )
+    }
+  }
+}
+
+@Composable
+fun ConnectionStateBadge(
+  state: ConnectionState,
+  modifier: Modifier = Modifier,
+) {
+  val (containerColor, contentColor, icon) =
+    when (state) {
+      ConnectionState.DISCONNECTED ->
+        Triple(
+          MaterialTheme.colorScheme.surfaceContainerHigh,
+          MaterialTheme.colorScheme.onSurfaceVariant,
+          Icons.Rounded.LinkOff,
+        )
+      ConnectionState.SEARCHING ->
+        Triple(BridgeIndigoContainer, BridgeIndigo, Icons.Rounded.Radar)
+      ConnectionState.CONNECTING ->
+        Triple(SignalAmberContainer, SignalAmber, Icons.Rounded.Sync)
+      ConnectionState.CONNECTED ->
+        Triple(ElectricCyanContainer, ElectricCyan, Icons.Rounded.CheckCircle)
+      ConnectionState.STREAMING ->
+        Triple(SignalEmeraldContainer, SignalEmerald, Icons.Rounded.CastConnected)
+      ConnectionState.ERROR ->
+        Triple(SignalCoralContainer, SignalCoral, Icons.Rounded.ErrorOutline)
+    }
+
+  Surface(
+    modifier = modifier.testTag("connection_state_badge"),
+    shape = RoundedCornerShape(999.dp),
+    color = containerColor,
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = state.label,
+        tint = contentColor,
+        modifier = Modifier.size(14.dp),
+      )
+      Text(
+        text = state.label,
+        style = MaterialTheme.typography.labelSmall,
+        color = contentColor,
+        maxLines = 1,
+      )
+    }
+  }
+}
+
+@Composable
+fun SessionErrorBanner(
+  errorMessage: String?,
+  onDismiss: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  if (!errorMessage.isNullOrBlank()) {
+    Surface(
+      modifier = modifier.fillMaxWidth().testTag("session_error_banner"),
+      color = SignalCoralContainer,
+      shape = MaterialTheme.shapes.medium,
+      border = BorderStroke(1.dp, SignalCoral.copy(alpha = 0.55f)),
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.ErrorOutline,
+          contentDescription = "Session error",
+          tint = SignalCoral,
+          modifier = Modifier.size(20.dp),
+        )
+        Text(
+          text = errorMessage,
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurface,
+          modifier = Modifier.weight(1f),
+        )
+        IconButton(
+          onClick = onDismiss,
+          modifier = Modifier.size(48.dp).testTag("dismiss_error_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Close,
+            contentDescription = "Dismiss error",
+            tint = SignalCoral,
+          )
+        }
+      }
     }
   }
 }
@@ -136,71 +243,6 @@ fun ModuleReadinessCard(
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
-    }
-  }
-}
-
-@Composable
-fun PipelineNoticeBanner(
-  result: PipelineActionResult,
-  onDismiss: () -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  if (result is PipelineActionResult.PendingImplementation) {
-    Surface(
-      modifier = modifier.fillMaxWidth().testTag("pipeline_pending_banner"),
-      color = SignalAmberContainer,
-      shape = MaterialTheme.shapes.medium,
-      border = BorderStroke(1.dp, SignalAmber.copy(alpha = 0.55f)),
-    ) {
-      Column(
-        modifier = Modifier.padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-      ) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.weight(1f),
-          ) {
-            Icon(
-              imageVector = Icons.Outlined.Construction,
-              contentDescription = "Pipeline pending implementation",
-              tint = SignalAmber,
-              modifier = Modifier.size(20.dp),
-            )
-            Text(
-              text = "${result.moduleName} • Not Active",
-              style = MaterialTheme.typography.titleSmall,
-              color = SignalAmber,
-            )
-          }
-          IconButton(
-            onClick = onDismiss,
-            modifier = Modifier.size(48.dp).testTag("dismiss_pipeline_notice_button"),
-          ) {
-            Icon(
-              imageVector = Icons.Outlined.Close,
-              contentDescription = "Dismiss pipeline notice",
-              tint = SignalAmber,
-            )
-          }
-        }
-        Text(
-          text = result.reason,
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurface,
-        )
-        Text(
-          text = "Next milestone: ${result.nextMilestone}",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
     }
   }
 }

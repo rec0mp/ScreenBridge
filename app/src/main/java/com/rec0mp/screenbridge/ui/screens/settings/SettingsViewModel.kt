@@ -54,8 +54,12 @@ class SettingsViewModel(
     viewModelScope.launch { appContainer.settingsRepository.updateHardwareH264Preferred(enabled) }
   }
 
-  fun updateCaptureInternalAudio(enabled: Boolean) {
-    viewModelScope.launch { appContainer.settingsRepository.updateCaptureInternalAudio(enabled) }
+  fun updateAdaptiveFallback(enabled: Boolean) {
+    viewModelScope.launch { appContainer.settingsRepository.updateAdaptiveFallbackEnabled(enabled) }
+  }
+
+  fun updateUseStunFallback(enabled: Boolean) {
+    viewModelScope.launch { appContainer.settingsRepository.updateUseStunFallback(enabled) }
   }
 
   fun updateAutoFullscreenInDex(enabled: Boolean) {

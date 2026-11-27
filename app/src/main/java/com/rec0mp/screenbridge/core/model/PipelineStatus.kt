@@ -1,10 +1,31 @@
 package com.rec0mp.screenbridge.core.model
 
 enum class ImplementationPhase(val badgeText: String) {
-  IMPLEMENTED("Ready"),
-  SCAFFOLDED("Scaffolded — Pending"),
+  IMPLEMENTED("Active"),
+  SCAFFOLDED("Phase 3 Planned"),
   NOT_IMPLEMENTED("Not Implemented"),
 }
+
+enum class ConnectionState(val label: String) {
+  DISCONNECTED("Disconnected"),
+  SEARCHING("Searching"),
+  CONNECTING("Connecting"),
+  CONNECTED("Connected"),
+  STREAMING("Streaming"),
+  ERROR("Error"),
+}
+
+data class StreamStats(
+  val width: Int = 1920,
+  val height: Int = 1080,
+  val fps: Int = 30,
+  val bitrateKbps: Int = 0,
+  val targetBitrateMbps: Int = 6,
+  val codec: String = "H.264",
+  val packetLossPercent: Double = 0.0,
+  val rttMs: Long = 0L,
+  val fallbackTier: Int = 0,
+)
 
 data class ModuleArchitectureStatus(
   val id: String,
@@ -15,28 +36,21 @@ data class ModuleArchitectureStatus(
   val details: String,
 )
 
-sealed interface PipelineActionResult {
-  data object Idle : PipelineActionResult
-
-  data class PendingImplementation(
-    val moduleName: String,
-    val reason: String,
-    val nextMilestone: String,
-  ) : PipelineActionResult
-}
-
 data class DiscoveredPeer(
   val id: String,
-  val name: String,
-  val hostAddress: String?,
-  val transportMode: TransportMode,
-  val isDirectCapable: Boolean,
+  val serviceName: String,
+  val displayName: String,
+  val hostAddress: String,
+  val port: Int,
+  val transportMode: TransportMode = TransportMode.WIFI_LAN,
 )
 
 sealed interface DiscoveryState {
   data object Idle : DiscoveryState
 
-  data class PendingEngine(val transportMode: TransportMode, val message: String) : DiscoveryState
+  data class Searching(val peers: List<DiscoveredPeer>) : DiscoveryState
 
   data class Available(val peers: List<DiscoveredPeer>) : DiscoveryState
+
+  data class Error(val message: String) : DiscoveryState
 }

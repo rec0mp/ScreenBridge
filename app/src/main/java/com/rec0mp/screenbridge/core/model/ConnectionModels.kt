@@ -14,11 +14,11 @@ enum class DeviceRole(val title: String, val targetDeviceHint: String) {
 enum class TransportMode(val label: String, val summary: String) {
   WIFI_LAN(
     label = "Wi-Fi LAN (mDNS)",
-    summary = "Peer discovery & direct local WebRTC over shared Wi-Fi subnet",
+    summary = "NSD/mDNS peer discovery & direct local WebRTC over Wi-Fi",
   ),
   WIFI_DIRECT(
-    label = "Wi-Fi Direct (P2P)",
-    summary = "Direct device-to-device group negotiation without router dependency",
+    label = "Wi-Fi Direct (Phase 3)",
+    summary = "Scheduled for Phase 3; Phase 2 uses Wi-Fi LAN",
   ),
 }
 
@@ -28,8 +28,8 @@ enum class VideoResolutionPreset(
   val height: Int,
 ) {
   HD_720P("720p (1280×720)", 1280, 720),
+  HD_900P("900p (1600×900)", 1600, 900),
   FHD_1080P("1080p (1920×1080)", 1920, 1080),
-  QHD_1440P("1440p (2560×1440)", 2560, 1440),
 }
 
 enum class FrameRatePreset(val fps: Int, val label: String) {
@@ -43,10 +43,12 @@ data class ConnectionSettings(
   val discoveryPort: Int = 5353,
   val signalingPort: Int = 8899,
   val resolutionPreset: VideoResolutionPreset = VideoResolutionPreset.FHD_1080P,
-  val frameRatePreset: FrameRatePreset = FrameRatePreset.FPS_60,
-  val maxVideoBitrateMbps: Int = 12,
+  val frameRatePreset: FrameRatePreset = FrameRatePreset.FPS_30,
+  val maxVideoBitrateMbps: Int = 6,
   val hardwareH264Preferred: Boolean = true,
-  val captureInternalAudio: Boolean = true,
+  val adaptiveFallbackEnabled: Boolean = true,
+  val useStunFallback: Boolean = false,
+  val captureInternalAudio: Boolean = false,
   val autoFullscreenInDex: Boolean = true,
   val keepScreenAwakeOnReceive: Boolean = true,
 )

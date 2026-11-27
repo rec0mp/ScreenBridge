@@ -6,12 +6,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import com.rec0mp.screenbridge.core.di.AppContainer
 import com.rec0mp.screenbridge.ui.ScreenBridgeApp
 import com.rec0mp.screenbridge.ui.theme.ScreenBridgeTheme
 
 class MainActivity : ComponentActivity() {
-  private val appContainer by lazy { AppContainer(applicationContext) }
+  private val appContainer by lazy {
+    (application as ScreenBridgeApplication).appContainer
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)

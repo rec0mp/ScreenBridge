@@ -5,37 +5,40 @@ import com.rec0mp.screenbridge.core.model.ModuleArchitectureStatus
 import com.rec0mp.screenbridge.core.settings.ConnectionSettingsRepository
 import com.rec0mp.screenbridge.core.settings.DataStoreSettingsRepository
 import com.rec0mp.screenbridge.feature.discovery.LocalDiscoveryEngine
-import com.rec0mp.screenbridge.feature.discovery.StubLocalDiscoveryEngine
-import com.rec0mp.screenbridge.feature.media.capture.SenderMediaPipeline
-import com.rec0mp.screenbridge.feature.media.capture.StubSenderMediaPipeline
-import com.rec0mp.screenbridge.feature.media.playback.ReceiverMediaPipeline
-import com.rec0mp.screenbridge.feature.media.playback.StubReceiverMediaPipeline
-import com.rec0mp.screenbridge.feature.webrtc.StubLocalSignalingChannel
-import com.rec0mp.screenbridge.feature.webrtc.StubWebRtcEngine
+import com.rec0mp.screenbridge.feature.discovery.NsdLocalDiscoveryEngine
+import com.rec0mp.screenbridge.feature.media.capture.MediaProjectionController
+import com.rec0mp.screenbridge.feature.media.capture.SenderMediaCoordinator
+import com.rec0mp.screenbridge.feature.media.playback.ReceiverMediaCoordinator
+import com.rec0mp.screenbridge.feature.webrtc.PeerConnectionManager
+import com.rec0mp.screenbridge.feature.webrtc.ScreenBridgeWebRtcEngine
 import com.rec0mp.screenbridge.feature.webrtc.WebRtcEngine
 
 /**
- * Lightweight dependency container using constructor injection.
- * Keeps UI and ViewModels cleanly decoupled from concrete Phase 2 WebRTC/Media implementations.
+ * Application-scoped dependency container shared by MainActivity and ScreenCaptureService.
  */
 class AppContainer(context: Context) {
-  val settingsRepository: ConnectionSettingsRepository =
-    DataStoreSettingsRepository(context.applicationContext)
+  private val appContext = context.applicationContext
 
-  val discoveryEngine: LocalDiscoveryEngine = StubLocalDiscoveryEngine()
+  val settingsRepository: ConnectionSettingsRepository = DataStoreSettingsRepository(appContext)
 
-  val senderMediaPipeline: SenderMediaPipeline = StubSenderMediaPipeline()
+  val discoveryEngine: LocalDiscoveryEngine = NsdLocalDiscoveryEngine(appContext)
 
-  val receiverMediaPipeline: ReceiverMediaPipeline = StubReceiverMediaPipeline()
+  val mediaProjectionController: MediaProjectionController = MediaProjectionController(appContext)
 
-  val webRtcEngine: WebRtcEngine = StubWebRtcEngine(StubLocalSignalingChannel())
+  val senderMediaCoordinator: SenderMediaCoordinator = SenderMediaCoordinator()
+
+  val receiverMediaCoordinator: ReceiverMediaCoordinator = ReceiverMediaCoordinator()
+
+  val peerConnectionManager: PeerConnectionManager = PeerConnectionManager(appContext)
+
+  val webRtcEngine: WebRtcEngine = ScreenBridgeWebRtcEngine(peerConnectionManager)
 
   val moduleStatuses: List<ModuleArchitectureStatus>
     get() =
       listOf(
         discoveryEngine.architectureStatus,
-        senderMediaPipeline.architectureStatus,
-        receiverMediaPipeline.architectureStatus,
+        senderMediaCoordinator.architectureStatus,
+        receiverMediaCoordinator.architectureStatus,
         webRtcEngine.architectureStatus,
       )
 }

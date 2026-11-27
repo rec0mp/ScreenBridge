@@ -124,13 +124,14 @@ fun SettingsScreen(
               val sPort = signalingPortDraft.toIntOrNull() ?: settings.signalingPort
               viewModel.updatePorts(dPort, sPort)
             },
-            modifier = Modifier.align(Alignment.End).height(48.dp).testTag("settings_save_network_button"),
+            modifier =
+              Modifier.align(Alignment.End).height(48.dp).testTag("settings_save_network_button"),
           ) {
             Text("Save Identity & Ports")
           }
 
           Text(
-            text = "Preferred Transport",
+            text = "Transport",
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurface,
           )
@@ -141,19 +142,28 @@ fun SettingsScreen(
             TransportMode.entries.forEach { mode ->
               FilterChip(
                 selected = settings.transportMode == mode,
+                enabled = mode == TransportMode.WIFI_LAN,
                 onClick = { viewModel.updateTransportMode(mode) },
                 label = { Text(mode.label) },
                 modifier = Modifier.testTag("settings_transport_${mode.name}"),
               )
             }
           }
+
+          SettingsSwitchRow(
+            title = "Optional STUN ICE Fallback",
+            subtitle = "Disabled by default for pure offline Wi-Fi LAN; enable only if needed across subnets",
+            checked = settings.useStunFallback,
+            onCheckedChange = viewModel::updateUseStunFallback,
+            testTag = "settings_stun_fallback_switch",
+          )
         }
       }
 
       item {
-        SettingsSectionCard(title = "Sender Media Targets (H.264 & Audio)") {
+        SettingsSectionCard(title = "Sender Video Encoding (H.264 • Video Only)") {
           Text(
-            text = "Target Stream Resolution",
+            text = "Initial Stream Resolution",
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurface,
           )
@@ -206,25 +216,25 @@ fun SettingsScreen(
             Slider(
               value = settings.maxVideoBitrateMbps.toFloat(),
               onValueChange = { viewModel.updateMaxBitrateMbps(it.roundToInt()) },
-              valueRange = 2f..40f,
+              valueRange = 2f..25f,
               modifier = Modifier.testTag("settings_bitrate_slider"),
             )
           }
 
           SettingsSwitchRow(
             title = "Prefer Hardware H.264 Encoder",
-            subtitle = "Use MediaCodec video/avc hardware surface on Galaxy S25",
+            subtitle = "Prioritize MediaCodec video/avc hardware surface on Galaxy S25",
             checked = settings.hardwareH264Preferred,
             onCheckedChange = viewModel::updateHardwareH264,
             testTag = "settings_hw_h264_switch",
           )
 
           SettingsSwitchRow(
-            title = "Capture Internal Audio",
-            subtitle = "AudioPlaybackCapture API (API 29+) where apps permit",
-            checked = settings.captureInternalAudio,
-            onCheckedChange = viewModel::updateCaptureInternalAudio,
-            testTag = "settings_internal_audio_switch",
+            title = "Adaptive Resolution Fallback",
+            subtitle = "Step down 1080p→900p→720p @ 30 FPS automatically under Wi-Fi congestion",
+            checked = settings.adaptiveFallbackEnabled,
+            onCheckedChange = viewModel::updateAdaptiveFallback,
+            testTag = "settings_adaptive_fallback_switch",
           )
         }
       }
@@ -233,14 +243,14 @@ fun SettingsScreen(
         SettingsSectionCard(title = "Receiver & Samsung DeX Behavior") {
           SettingsSwitchRow(
             title = "Auto-Fullscreen in Samsung DeX",
-            subtitle = "Expand stream viewport when launched on a DeX external display",
+            subtitle = "Expand stream viewport automatically when video begins in DeX window",
             checked = settings.autoFullscreenInDex,
             onCheckedChange = viewModel::updateAutoFullscreenInDex,
             testTag = "settings_dex_fullscreen_switch",
           )
           SettingsSwitchRow(
             title = "Keep Screen Awake While Receiving",
-            subtitle = "Prevent Galaxy S10 display sleep during active receiver sessions",
+            subtitle = "Prevent Galaxy S10 / TV display sleep during active receiver sessions",
             checked = settings.keepScreenAwakeOnReceive,
             onCheckedChange = viewModel::updateKeepScreenAwake,
             testTag = "settings_keep_awake_switch",

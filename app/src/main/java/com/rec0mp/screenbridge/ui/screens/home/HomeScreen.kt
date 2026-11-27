@@ -45,11 +45,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.rec0mp.screenbridge.core.model.ConnectionState
+import com.rec0mp.screenbridge.ui.components.ConnectionStateBadge
 import com.rec0mp.screenbridge.ui.components.ModuleReadinessCard
 import com.rec0mp.screenbridge.ui.theme.BridgeIndigo
 import com.rec0mp.screenbridge.ui.theme.ElectricCyan
-import com.rec0mp.screenbridge.ui.theme.SignalAmber
-import com.rec0mp.screenbridge.ui.theme.SignalAmberContainer
+import com.rec0mp.screenbridge.ui.theme.SignalEmerald
+import com.rec0mp.screenbridge.ui.theme.SignalEmeraldContainer
 
 @Composable
 fun HomeScreen(
@@ -76,6 +78,7 @@ fun HomeScreen(
         HeroBridgeHeader(
           deviceName = uiState.settings.deviceName,
           transportLabel = uiState.settings.transportMode.label,
+          connectionState = uiState.connectionState,
           onOpenSettings = onNavigateToSettings,
         )
       }
@@ -96,8 +99,8 @@ fun HomeScreen(
           ) {
             RoleActionCard(
               title = "Sender Mode",
-              subtitle = "Mirror this screen out",
-              targetDevice = "Galaxy S25 • MediaProjection + H.264 + AudioPlaybackCapture",
+              subtitle = "Share this screen wirelessly",
+              targetDevice = "Galaxy S25 • MediaProjection + HW H.264 (1080p@30)",
               accentColor = ElectricCyan,
               icon = Icons.Outlined.Cast,
               testTag = "home_sender_card",
@@ -106,8 +109,8 @@ fun HomeScreen(
             )
             RoleActionCard(
               title = "Receiver Mode",
-              subtitle = "Display & play incoming stream",
-              targetDevice = "Galaxy S10 • Resizable DeX Window & Fullscreen",
+              subtitle = "Display live WebRTC video stream",
+              targetDevice = "Galaxy S10 • Resizable DeX Window & Fullscreen TV",
               accentColor = BridgeIndigo,
               icon = Icons.Outlined.DesktopWindows,
               testTag = "home_receiver_card",
@@ -119,8 +122,8 @@ fun HomeScreen(
           Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             RoleActionCard(
               title = "Sender Mode",
-              subtitle = "Mirror this screen out",
-              targetDevice = "Galaxy S25 • MediaProjection + H.264 + AudioPlaybackCapture",
+              subtitle = "Share this screen wirelessly",
+              targetDevice = "Galaxy S25 • MediaProjection + HW H.264 (1080p@30)",
               accentColor = ElectricCyan,
               icon = Icons.Outlined.Cast,
               testTag = "home_sender_card",
@@ -128,8 +131,8 @@ fun HomeScreen(
             )
             RoleActionCard(
               title = "Receiver Mode",
-              subtitle = "Display & play incoming stream",
-              targetDevice = "Galaxy S10 • Resizable DeX Window & Fullscreen",
+              subtitle = "Display live WebRTC video stream",
+              targetDevice = "Galaxy S10 • Resizable DeX Window & Fullscreen TV",
               accentColor = BridgeIndigo,
               icon = Icons.Outlined.DesktopWindows,
               testTag = "home_receiver_card",
@@ -147,12 +150,12 @@ fun HomeScreen(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = "Architecture & Pipeline Modules",
+            text = "Streaming Pipeline Modules",
             style = MaterialTheme.typography.titleLarge,
             color = MaterialTheme.colorScheme.onBackground,
           )
           Text(
-            text = "Zero Cloud",
+            text = "Zero Cloud • LAN",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.tertiary,
           )
@@ -170,6 +173,7 @@ fun HomeScreen(
 private fun HeroBridgeHeader(
   deviceName: String,
   transportLabel: String,
+  connectionState: ConnectionState,
   onOpenSettings: () -> Unit,
 ) {
   val cyanGlow = ElectricCyan.copy(alpha = 0.16f)
@@ -209,16 +213,22 @@ private fun HeroBridgeHeader(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Surface(
-          shape = RoundedCornerShape(999.dp),
-          color = SignalAmberContainer,
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
         ) {
-          Text(
-            text = "PHASE 1 • ARCHITECTURE READY",
-            style = MaterialTheme.typography.labelSmall,
-            color = SignalAmber,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-          )
+          Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = SignalEmeraldContainer,
+          ) {
+            Text(
+              text = "PHASE 2 • LIVE VIDEO",
+              style = MaterialTheme.typography.labelSmall,
+              color = SignalEmerald,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            )
+          }
+          ConnectionStateBadge(state = connectionState)
         }
 
         OutlinedButton(
@@ -249,7 +259,7 @@ private fun HeroBridgeHeader(
         )
         Text(
           text =
-            "Peer-to-peer wireless screen & audio mirroring over local Wi-Fi LAN or Wi-Fi Direct. MediaProjection and WebRTC pipelines are cleanly isolated for Phase 2.",
+            "Real-time peer-to-peer H.264 screen mirroring over local Wi-Fi LAN using MediaProjection, WebRTC, and mDNS discovery — zero cloud servers.",
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

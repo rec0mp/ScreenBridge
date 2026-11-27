@@ -30,14 +30,15 @@ class DataStoreSettingsRepository(private val context: Context) : ConnectionSett
     val FRAME_RATE_PRESET = stringPreferencesKey("frame_rate_preset")
     val MAX_BITRATE_MBPS = intPreferencesKey("max_bitrate_mbps")
     val HARDWARE_H264 = booleanPreferencesKey("hardware_h264")
+    val ADAPTIVE_FALLBACK = booleanPreferencesKey("adaptive_fallback")
+    val USE_STUN_FALLBACK = booleanPreferencesKey("use_stun_fallback")
     val CAPTURE_INTERNAL_AUDIO = booleanPreferencesKey("capture_internal_audio")
     val AUTO_FULLSCREEN_DEX = booleanPreferencesKey("auto_fullscreen_dex")
     val KEEP_SCREEN_AWAKE = booleanPreferencesKey("keep_screen_awake")
   }
 
   private val defaultDeviceName: String
-    get() =
-      Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+    get() = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
 
   override val settings: Flow<ConnectionSettings> =
     context.screenBridgeDataStore.data.map { prefs ->
@@ -55,10 +56,12 @@ class DataStoreSettingsRepository(private val context: Context) : ConnectionSett
         frameRatePreset =
           prefs[Keys.FRAME_RATE_PRESET]?.let {
             runCatching { FrameRatePreset.valueOf(it) }.getOrNull()
-          } ?: FrameRatePreset.FPS_60,
-        maxVideoBitrateMbps = prefs[Keys.MAX_BITRATE_MBPS] ?: 12,
+          } ?: FrameRatePreset.FPS_30,
+        maxVideoBitrateMbps = prefs[Keys.MAX_BITRATE_MBPS] ?: 6,
         hardwareH264Preferred = prefs[Keys.HARDWARE_H264] ?: true,
-        captureInternalAudio = prefs[Keys.CAPTURE_INTERNAL_AUDIO] ?: true,
+        adaptiveFallbackEnabled = prefs[Keys.ADAPTIVE_FALLBACK] ?: true,
+        useStunFallback = prefs[Keys.USE_STUN_FALLBACK] ?: false,
+        captureInternalAudio = prefs[Keys.CAPTURE_INTERNAL_AUDIO] ?: false,
         autoFullscreenInDex = prefs[Keys.AUTO_FULLSCREEN_DEX] ?: true,
         keepScreenAwakeOnReceive = prefs[Keys.KEEP_SCREEN_AWAKE] ?: true,
       )
@@ -89,11 +92,19 @@ class DataStoreSettingsRepository(private val context: Context) : ConnectionSett
   }
 
   override suspend fun updateMaxBitrateMbps(mbps: Int) {
-    context.screenBridgeDataStore.edit { it[Keys.MAX_BITRATE_MBPS] = mbps.coerceIn(2, 40) }
+    context.screenBridgeDataStore.edit { it[Keys.MAX_BITRATE_MBPS] = mbps.coerceIn(2, 25) }
   }
 
   override suspend fun updateHardwareH264Preferred(enabled: Boolean) {
     context.screenBridgeDataStore.edit { it[Keys.HARDWARE_H264] = enabled }
+  }
+
+  override suspend fun updateAdaptiveFallbackEnabled(enabled: Boolean) {
+    context.screenBridgeDataStore.edit { it[Keys.ADAPTIVE_FALLBACK] = enabled }
+  }
+
+  override suspend fun updateUseStunFallback(enabled: Boolean) {
+    context.screenBridgeDataStore.edit { it[Keys.USE_STUN_FALLBACK] = enabled }
   }
 
   override suspend fun updateCaptureInternalAudio(enabled: Boolean) {

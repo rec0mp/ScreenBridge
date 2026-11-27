@@ -23,12 +23,12 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `architecture modules honestly report pending pipeline status`() {
+  fun `all Phase 2 pipeline modules report active implementation status`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val container = AppContainer(context)
     assertEquals(4, container.moduleStatuses.size)
     assertTrue(
-      container.moduleStatuses.all { it.phase != ImplementationPhase.IMPLEMENTED },
+      container.moduleStatuses.all { it.phase == ImplementationPhase.IMPLEMENTED },
     )
   }
 }

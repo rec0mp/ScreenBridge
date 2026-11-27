@@ -24,14 +24,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.VolumeOff
-import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PlayCircleOutline
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalIconButton
@@ -42,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,14 +61,19 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.rec0mp.screenbridge.core.model.ImplementationPhase
+import com.rec0mp.screenbridge.core.model.ConnectionState
+import com.rec0mp.screenbridge.core.model.StreamStats
 import com.rec0mp.screenbridge.feature.media.playback.ReceiverEnvironmentInfo
-import com.rec0mp.screenbridge.ui.components.PhaseStatusBadge
-import com.rec0mp.screenbridge.ui.components.PipelineNoticeBanner
+import com.rec0mp.screenbridge.feature.media.playback.ReceiverVideoRenderer
+import com.rec0mp.screenbridge.ui.components.ConnectionStateBadge
+import com.rec0mp.screenbridge.ui.components.SessionErrorBanner
 import com.rec0mp.screenbridge.ui.components.SpecMetricTile
 import com.rec0mp.screenbridge.ui.theme.BridgeIndigo
 import com.rec0mp.screenbridge.ui.theme.ElectricCyan
 import com.rec0mp.screenbridge.ui.theme.ObsidianBg
+import com.rec0mp.screenbridge.ui.theme.SignalCoral
+import org.webrtc.EglBase
+import org.webrtc.VideoTrack
 
 @Composable
 fun ReceiverScreen(
@@ -76,6 +86,19 @@ fun ReceiverScreen(
   val view = LocalView.current
   val context = LocalContext.current
   val activity = context.findActivity()
+
+  LaunchedEffect(Unit) {
+    viewModel.refreshLocalAddresses()
+  }
+
+  LaunchedEffect(uiState.remoteVideoTrack, uiState.settings.autoFullscreenInDex, activity) {
+    val isMultiWindow = activity?.isInMultiWindowMode == true
+    if (uiState.remoteVideoTrack != null && uiState.settings.autoFullscreenInDex && isMultiWindow) {
+      if (!uiState.isFullscreen) {
+        viewModel.toggleFullscreen()
+      }
+    }
+  }
 
   BackHandler(enabled = uiState.isFullscreen) {
     viewModel.exitFullscreen()
@@ -104,9 +127,9 @@ fun ReceiverScreen(
     }
   }
 
-  DisposableEffect(uiState.settings.keepScreenAwakeOnReceive, activity) {
+  DisposableEffect(uiState.settings.keepScreenAwakeOnReceive, uiState.isReceiverRunning, activity) {
     val window = activity?.window
-    if (window != null && uiState.settings.keepScreenAwakeOnReceive) {
+    if (window != null && uiState.settings.keepScreenAwakeOnReceive && uiState.isReceiverRunning) {
       window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
     onDispose {
@@ -136,10 +159,12 @@ fun ReceiverScreen(
       ) {
         StreamViewportSurface(
           envInfo = envInfo,
+          connectionState = uiState.connectionState,
           signalingPort = uiState.settings.signalingPort,
-          isAudioMuted = uiState.isAudioMuted,
+          remoteVideoTrack = uiState.remoteVideoTrack,
+          remoteSenderName = uiState.remoteSenderName,
+          eglContext = viewModel.eglContext,
           onToggleFullscreen = viewModel::toggleFullscreen,
-          onToggleMute = viewModel::toggleAudioMute,
           modifier = Modifier.fillMaxSize(),
         )
       }
@@ -162,48 +187,65 @@ fun ReceiverScreen(
                 color = MaterialTheme.colorScheme.onBackground,
               )
               Text(
-                text = "Target: Samsung Galaxy S10 • Samsung DeX & Resizable Window Ready",
+                text = "Target: Samsung Galaxy S10 • Samsung DeX & Resizable TV Window",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
-            PhaseStatusBadge(phase = ImplementationPhase.SCAFFOLDED)
+            ConnectionStateBadge(state = uiState.connectionState)
           }
         }
 
         item {
-          PipelineNoticeBanner(
-            result = uiState.pipelineResult,
-            onDismiss = viewModel::dismissPipelineNotice,
+          SessionErrorBanner(
+            errorMessage = uiState.errorMessage,
+            onDismiss = viewModel::dismissError,
           )
         }
 
         item {
           StreamViewportSurface(
             envInfo = envInfo,
+            connectionState = uiState.connectionState,
             signalingPort = uiState.settings.signalingPort,
-            isAudioMuted = uiState.isAudioMuted,
+            remoteVideoTrack = uiState.remoteVideoTrack,
+            remoteSenderName = uiState.remoteSenderName,
+            eglContext = viewModel.eglContext,
             onToggleFullscreen = viewModel::toggleFullscreen,
-            onToggleMute = viewModel::toggleAudioMute,
             modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
           )
         }
 
         item {
+          val stats: StreamStats = uiState.streamStats
+          val bitrateLabel =
+            if (stats.bitrateKbps > 0) String.format("%.1f Mbps", stats.bitrateKbps / 1000.0) else "—"
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
           ) {
             SpecMetricTile(
-              icon = Icons.Outlined.DesktopWindows,
-              label = "Window Size",
-              value = "${envInfo.windowWidthDp}×${envInfo.windowHeightDp} dp",
+              icon = Icons.Outlined.Videocam,
+              label = "Stream",
+              value =
+                if (uiState.remoteVideoTrack != null) "${stats.width}×${stats.height}" else "Waiting",
               modifier = Modifier.weight(1f),
             )
             SpecMetricTile(
-              icon = Icons.Outlined.Fullscreen,
-              label = "DeX / Multi-Win",
-              value = if (envInfo.isDexModeLikely) "Desktop / Freeform" else "Standard",
+              icon = Icons.Outlined.Speed,
+              label = "FPS / Rate",
+              value = if (uiState.remoteVideoTrack != null) "${stats.fps} • $bitrateLabel" else "—",
+              modifier = Modifier.weight(1f),
+            )
+            SpecMetricTile(
+              icon = Icons.Outlined.DesktopWindows,
+              label = "Window",
+              value =
+                if (envInfo.isDexModeLikely) {
+                  "DeX ${envInfo.windowWidthDp}×${envInfo.windowHeightDp}"
+                } else {
+                  "${envInfo.windowWidthDp}×${envInfo.windowHeightDp} dp"
+                },
               modifier = Modifier.weight(1f),
             )
           }
@@ -221,22 +263,64 @@ fun ReceiverScreen(
               verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
               Text(
-                text = "Receiver Controls",
+                text = "Receiver Controls & Local Address",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
               )
-              Text(
-                text =
-                  "Window resizing, Samsung DeX density retention, and system-bar fullscreen mode are live. VideoTrack decoding and AudioTrack output will bind to this viewport in Phase 2.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
+
+              val addressesText =
+                if (uiState.localIpv4Addresses.isEmpty()) {
+                  "No Wi-Fi IPv4 detected • Connect to Wi-Fi LAN"
+                } else {
+                  uiState.localIpv4Addresses.joinToString(", ") {
+                    "$it:${uiState.settings.signalingPort}"
+                  }
+                }
+
+              Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Row(
+                  modifier = Modifier.padding(12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  Icon(
+                    imageVector = Icons.Outlined.Wifi,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                  )
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text =
+                        if (uiState.remoteSenderName != null) {
+                          "Connected Sender: ${uiState.remoteSenderName}"
+                        } else if (uiState.isAdvertising) {
+                          "Advertising via mDNS (${uiState.settings.deviceName})"
+                        } else {
+                          "Local Wi-Fi Endpoint"
+                        },
+                      style = MaterialTheme.typography.titleSmall,
+                      color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                      text = addressesText,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.primary,
+                    )
+                  }
+                }
+              }
+
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
               ) {
                 OutlinedButton(
                   onClick = onNavigateToSettings,
+                  enabled = !uiState.isReceiverRunning,
                   modifier =
                     Modifier.weight(1f).height(48.dp).testTag("receiver_settings_button"),
                 ) {
@@ -248,19 +332,59 @@ fun ReceiverScreen(
                   Spacer(modifier = Modifier.width(8.dp))
                   Text("Port & DeX")
                 }
-                Button(
-                  onClick = viewModel::attemptStartListening,
-                  modifier =
-                    Modifier.weight(1f).height(48.dp).testTag("receiver_listen_button"),
-                ) {
-                  Icon(
-                    imageVector = Icons.Outlined.PlayCircleOutline,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                  )
-                  Spacer(modifier = Modifier.width(8.dp))
-                  Text("Bind Receiver")
+
+                if (uiState.isReceiverRunning) {
+                  Button(
+                    onClick = viewModel::stopReceiver,
+                    colors =
+                      ButtonDefaults.buttonColors(
+                        containerColor = SignalCoral,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                      ),
+                    modifier =
+                      Modifier.weight(1f).height(48.dp).testTag("receiver_stop_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Outlined.StopCircle,
+                      contentDescription = null,
+                      modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Stop Receiver")
+                  }
+                } else {
+                  Button(
+                    onClick = viewModel::startReceiver,
+                    modifier =
+                      Modifier.weight(1f).height(48.dp).testTag("receiver_listen_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Outlined.PlayCircleOutline,
+                      contentDescription = null,
+                      modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Start Receiver")
+                  }
                 }
+              }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Outlined.Memory,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.size(15.dp),
+                )
+                Text(
+                  text = "Video Only (Phase 2) • Hardware H.264 Decoder • Resize DeX window freely",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
               }
             }
           }
@@ -273,10 +397,12 @@ fun ReceiverScreen(
 @Composable
 private fun StreamViewportSurface(
   envInfo: ReceiverEnvironmentInfo,
+  connectionState: ConnectionState,
   signalingPort: Int,
-  isAudioMuted: Boolean,
+  remoteVideoTrack: VideoTrack?,
+  remoteSenderName: String?,
+  eglContext: EglBase.Context,
   onToggleFullscreen: () -> Unit,
-  onToggleMute: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val cornerColor = ElectricCyan.copy(alpha = 0.55f)
@@ -288,98 +414,101 @@ private fun StreamViewportSurface(
     color = ObsidianBg,
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
   ) {
-    Box(
-      modifier =
-        Modifier.fillMaxSize().drawBehind {
-          val step = 48.dp.toPx()
-          var x = step
-          while (x < size.width) {
-            drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
-            x += step
+    Box(modifier = Modifier.fillMaxSize()) {
+      if (remoteVideoTrack != null) {
+        ReceiverVideoRenderer(
+          videoTrack = remoteVideoTrack,
+          eglContext = eglContext,
+          modifier = Modifier.fillMaxSize().testTag("receiver_video_surface_view"),
+        )
+      } else {
+        Box(
+          modifier =
+            Modifier.fillMaxSize().drawBehind {
+              val step = 48.dp.toPx()
+              var x = step
+              while (x < size.width) {
+                drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
+                x += step
+              }
+              var y = step
+              while (y < size.height) {
+                drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+                y += step
+              }
+              val bracket = 20.dp.toPx()
+              val inset = 14.dp.toPx()
+              drawLine(cornerColor, Offset(inset, inset), Offset(inset + bracket, inset), 3f)
+              drawLine(cornerColor, Offset(inset, inset), Offset(inset, inset + bracket), 3f)
+              drawLine(
+                cornerColor,
+                Offset(size.width - inset, size.height - inset),
+                Offset(size.width - inset - bracket, size.height - inset),
+                3f,
+              )
+              drawLine(
+                cornerColor,
+                Offset(size.width - inset, size.height - inset),
+                Offset(size.width - inset, size.height - inset - bracket),
+                3f,
+              )
+            },
+        ) {
+          Column(
+            modifier = Modifier.align(Alignment.Center).padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.DesktopWindows,
+              contentDescription = "Receiver standby display",
+              tint = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(36.dp),
+            )
+            Text(
+              text =
+                when (connectionState) {
+                  ConnectionState.SEARCHING -> "Listening for Sender..."
+                  ConnectionState.CONNECTING -> "Negotiating WebRTC Stream..."
+                  ConnectionState.CONNECTED -> "Connected • Starting Video..."
+                  ConnectionState.STREAMING -> "Receiving Video..."
+                  ConnectionState.ERROR -> "Receiver Stopped"
+                  ConnectionState.DISCONNECTED -> "Receiver Standby"
+                },
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onSurface,
+              textAlign = TextAlign.Center,
+            )
+            Text(
+              text =
+                remoteSenderName?.let { "Sender: $it • Port :$signalingPort" }
+                  ?: "Local Signaling Port :$signalingPort • Tap Start Receiver below",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              textAlign = TextAlign.Center,
+            )
           }
-          var y = step
-          while (y < size.height) {
-            drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
-            y += step
-          }
-          val bracket = 20.dp.toPx()
-          val inset = 14.dp.toPx()
-          // Top-left reticle
-          drawLine(cornerColor, Offset(inset, inset), Offset(inset + bracket, inset), 3f)
-          drawLine(cornerColor, Offset(inset, inset), Offset(inset, inset + bracket), 3f)
-          // Bottom-right reticle
-          drawLine(
-            cornerColor,
-            Offset(size.width - inset, size.height - inset),
-            Offset(size.width - inset - bracket, size.height - inset),
-            3f,
-          )
-          drawLine(
-            cornerColor,
-            Offset(size.width - inset, size.height - inset),
-            Offset(size.width - inset, size.height - inset - bracket),
-            3f,
-          )
-        },
-    ) {
-      Column(
-        modifier = Modifier.align(Alignment.Center).padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        Icon(
-          imageVector = Icons.Outlined.DesktopWindows,
-          contentDescription = "Receiver SurfaceView placeholder",
-          tint = MaterialTheme.colorScheme.primary,
-          modifier = Modifier.size(36.dp),
-        )
-        Text(
-          text = "WebRTC SurfaceView Pending",
-          style = MaterialTheme.typography.titleMedium,
-          color = MaterialTheme.colorScheme.onSurface,
-          textAlign = TextAlign.Center,
-        )
-        Text(
-          text = "Local Signaling Port :$signalingPort • No Active Stream",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          textAlign = TextAlign.Center,
-        )
+        }
       }
 
-      Row(
-        modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      FilledTonalIconButton(
+        onClick = onToggleFullscreen,
+        modifier =
+          Modifier.align(Alignment.TopEnd)
+            .padding(12.dp)
+            .size(48.dp)
+            .testTag("receiver_fullscreen_button"),
       ) {
-        FilledTonalIconButton(
-          onClick = onToggleMute,
-          modifier = Modifier.size(48.dp).testTag("receiver_mute_button"),
-        ) {
-          Icon(
-            imageVector =
-              if (isAudioMuted) {
-                Icons.AutoMirrored.Outlined.VolumeOff
-              } else {
-                Icons.AutoMirrored.Outlined.VolumeUp
-              },
-            contentDescription = if (isAudioMuted) "Unmute receiver audio" else "Mute receiver audio",
-          )
-        }
-        FilledTonalIconButton(
-          onClick = onToggleFullscreen,
-          modifier = Modifier.size(48.dp).testTag("receiver_fullscreen_button"),
-        ) {
-          Icon(
-            imageVector =
-              if (envInfo.isFullscreen) {
-                Icons.Outlined.FullscreenExit
-              } else {
-                Icons.Outlined.Fullscreen
-              },
-            contentDescription =
-              if (envInfo.isFullscreen) "Exit fullscreen" else "Enter fullscreen",
-          )
-        }
+        Icon(
+          imageVector =
+            if (envInfo.isFullscreen) {
+              Icons.Outlined.FullscreenExit
+            } else {
+              Icons.Outlined.Fullscreen
+            },
+          contentDescription =
+            if (envInfo.isFullscreen) "Exit fullscreen" else "Enter fullscreen",
+        )
       }
     }
   }

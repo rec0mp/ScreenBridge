@@ -54,7 +54,7 @@ jobs:
         run: ./gradlew --no-daemon clean :app:assembleDebug
 
       - name: Run Unit Tests
-        run: ./gradlew --no-daemon :app:testDebugUnitTest --tests com.rec0mp.screenbridge.ExampleUnitTest
+        run: ./gradlew --no-daemon :app:testDebugUnitTest
 
       - name: Verify Generated APK
         run: |
