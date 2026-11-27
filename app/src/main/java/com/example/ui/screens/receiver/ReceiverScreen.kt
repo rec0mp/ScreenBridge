@@ -1,0 +1,393 @@
+package com.example.ui.screens.receiver
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.Fullscreen
+import androidx.compose.material.icons.outlined.FullscreenExit
+import androidx.compose.material.icons.outlined.PlayCircleOutline
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.model.ImplementationPhase
+import com.example.feature.media.playback.ReceiverEnvironmentInfo
+import com.example.ui.components.PhaseStatusBadge
+import com.example.ui.components.PipelineNoticeBanner
+import com.example.ui.components.SpecMetricTile
+import com.example.ui.theme.BridgeIndigo
+import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.ObsidianBg
+
+@Composable
+fun ReceiverScreen(
+  viewModel: ReceiverViewModel,
+  onFullscreenChanged: (Boolean) -> Unit,
+  onNavigateToSettings: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  val view = LocalView.current
+  val context = LocalContext.current
+  val activity = context.findActivity()
+
+  BackHandler(enabled = uiState.isFullscreen) {
+    viewModel.exitFullscreen()
+  }
+
+  DisposableEffect(uiState.isFullscreen, view, activity) {
+    onFullscreenChanged(uiState.isFullscreen)
+    val window = activity?.window
+    if (window != null) {
+      val controller = WindowCompat.getInsetsController(window, view)
+      controller.systemBarsBehavior =
+        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+      if (uiState.isFullscreen) {
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+      } else {
+        controller.show(WindowInsetsCompat.Type.systemBars())
+      }
+    }
+    onDispose {
+      onFullscreenChanged(false)
+      val disposeWindow = activity?.window
+      if (disposeWindow != null) {
+        WindowCompat.getInsetsController(disposeWindow, view)
+          .show(WindowInsetsCompat.Type.systemBars())
+      }
+    }
+  }
+
+  DisposableEffect(uiState.settings.keepScreenAwakeOnReceive, activity) {
+    val window = activity?.window
+    if (window != null && uiState.settings.keepScreenAwakeOnReceive) {
+      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+    onDispose {
+      window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+  }
+
+  BoxWithConstraints(
+    modifier = modifier.fillMaxSize(),
+    contentAlignment = Alignment.TopCenter,
+  ) {
+    val widthDp = maxWidth.value.toInt()
+    val heightDp = maxHeight.value.toInt()
+    val isMultiWindow = activity?.isInMultiWindowMode == true
+    val envInfo =
+      ReceiverEnvironmentInfo(
+        windowWidthDp = widthDp,
+        windowHeightDp = heightDp,
+        isMultiWindow = isMultiWindow,
+        isDexModeLikely = isMultiWindow || widthDp >= 840,
+        isFullscreen = uiState.isFullscreen,
+      )
+
+    if (uiState.isFullscreen) {
+      Box(
+        modifier = Modifier.fillMaxSize().background(ObsidianBg).testTag("receiver_fullscreen_box"),
+      ) {
+        StreamViewportSurface(
+          envInfo = envInfo,
+          signalingPort = uiState.settings.signalingPort,
+          isAudioMuted = uiState.isAudioMuted,
+          onToggleFullscreen = viewModel::toggleFullscreen,
+          onToggleMute = viewModel::toggleAudioMute,
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
+    } else {
+      LazyColumn(
+        modifier = Modifier.fillMaxSize().widthIn(max = 960.dp),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+      ) {
+        item {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Receiver Viewport",
+                style = MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+              )
+              Text(
+                text = "Target: Samsung Galaxy S10 • Samsung DeX & Resizable Window Ready",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            PhaseStatusBadge(phase = ImplementationPhase.SCAFFOLDED)
+          }
+        }
+
+        item {
+          PipelineNoticeBanner(
+            result = uiState.pipelineResult,
+            onDismiss = viewModel::dismissPipelineNotice,
+          )
+        }
+
+        item {
+          StreamViewportSurface(
+            envInfo = envInfo,
+            signalingPort = uiState.settings.signalingPort,
+            isAudioMuted = uiState.isAudioMuted,
+            onToggleFullscreen = viewModel::toggleFullscreen,
+            onToggleMute = viewModel::toggleAudioMute,
+            modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+          )
+        }
+
+        item {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            SpecMetricTile(
+              icon = Icons.Outlined.DesktopWindows,
+              label = "Window Size",
+              value = "${envInfo.windowWidthDp}×${envInfo.windowHeightDp} dp",
+              modifier = Modifier.weight(1f),
+            )
+            SpecMetricTile(
+              icon = Icons.Outlined.Fullscreen,
+              label = "DeX / Multi-Win",
+              value = if (envInfo.isDexModeLikely) "Desktop / Freeform" else "Standard",
+              modifier = Modifier.weight(1f),
+            )
+          }
+        }
+
+        item {
+          Card(
+            colors =
+              CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            shape = MaterialTheme.shapes.large,
+          ) {
+            Column(
+              modifier = Modifier.padding(18.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Text(
+                text = "Receiver Controls",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text =
+                  "Window resizing, Samsung DeX density retention, and system-bar fullscreen mode are live. VideoTrack decoding and AudioTrack output will bind to this viewport in Phase 2.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                OutlinedButton(
+                  onClick = onNavigateToSettings,
+                  modifier =
+                    Modifier.weight(1f).height(48.dp).testTag("receiver_settings_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Outlined.Tune,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text("Port & DeX")
+                }
+                Button(
+                  onClick = viewModel::attemptStartListening,
+                  modifier =
+                    Modifier.weight(1f).height(48.dp).testTag("receiver_listen_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Outlined.PlayCircleOutline,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text("Bind Receiver")
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun StreamViewportSurface(
+  envInfo: ReceiverEnvironmentInfo,
+  signalingPort: Int,
+  isAudioMuted: Boolean,
+  onToggleFullscreen: () -> Unit,
+  onToggleMute: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val cornerColor = ElectricCyan.copy(alpha = 0.55f)
+  val gridColor = BridgeIndigo.copy(alpha = 0.14f)
+
+  Surface(
+    modifier = modifier.testTag("receiver_viewport_surface"),
+    shape = MaterialTheme.shapes.large,
+    color = ObsidianBg,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+  ) {
+    Box(
+      modifier =
+        Modifier.fillMaxSize().drawBehind {
+          val step = 48.dp.toPx()
+          var x = step
+          while (x < size.width) {
+            drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
+            x += step
+          }
+          var y = step
+          while (y < size.height) {
+            drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+            y += step
+          }
+          val bracket = 20.dp.toPx()
+          val inset = 14.dp.toPx()
+          // Top-left reticle
+          drawLine(cornerColor, Offset(inset, inset), Offset(inset + bracket, inset), 3f)
+          drawLine(cornerColor, Offset(inset, inset), Offset(inset, inset + bracket), 3f)
+          // Bottom-right reticle
+          drawLine(
+            cornerColor,
+            Offset(size.width - inset, size.height - inset),
+            Offset(size.width - inset - bracket, size.height - inset),
+            3f,
+          )
+          drawLine(
+            cornerColor,
+            Offset(size.width - inset, size.height - inset),
+            Offset(size.width - inset, size.height - inset - bracket),
+            3f,
+          )
+        },
+    ) {
+      Column(
+        modifier = Modifier.align(Alignment.Center).padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.DesktopWindows,
+          contentDescription = "Receiver SurfaceView placeholder",
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(36.dp),
+        )
+        Text(
+          text = "WebRTC SurfaceView Pending",
+          style = MaterialTheme.typography.titleMedium,
+          color = MaterialTheme.colorScheme.onSurface,
+          textAlign = TextAlign.Center,
+        )
+        Text(
+          text = "Local Signaling Port :$signalingPort • No Active Stream",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.Center,
+        )
+      }
+
+      Row(
+        modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        FilledTonalIconButton(
+          onClick = onToggleMute,
+          modifier = Modifier.size(48.dp).testTag("receiver_mute_button"),
+        ) {
+          Icon(
+            imageVector =
+              if (isAudioMuted) {
+                Icons.AutoMirrored.Outlined.VolumeOff
+              } else {
+                Icons.AutoMirrored.Outlined.VolumeUp
+              },
+            contentDescription = if (isAudioMuted) "Unmute receiver audio" else "Mute receiver audio",
+          )
+        }
+        FilledTonalIconButton(
+          onClick = onToggleFullscreen,
+          modifier = Modifier.size(48.dp).testTag("receiver_fullscreen_button"),
+        ) {
+          Icon(
+            imageVector =
+              if (envInfo.isFullscreen) {
+                Icons.Outlined.FullscreenExit
+              } else {
+                Icons.Outlined.Fullscreen
+              },
+            contentDescription =
+              if (envInfo.isFullscreen) "Exit fullscreen" else "Enter fullscreen",
+          )
+        }
+      }
+    }
+  }
+}
+
+private tailrec fun Context.findActivity(): Activity? =
+  when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+  }

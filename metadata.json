@@ -1,0 +1,6 @@
+{
+  "name": "ScreenBridge",
+  "description": "Wireless peer-to-peer screen mirroring between Android smartphones over Wi-Fi LAN, Wi-Fi Direct, and WebRTC with Samsung DeX support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

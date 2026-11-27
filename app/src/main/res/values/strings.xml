@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ScreenBridge</string>
+    <string name="service_notification_channel_name">ScreenBridge Mirroring</string>
+    <string name="service_notification_title">ScreenBridge Capture Ready</string>
+    <string name="service_notification_text">Foreground projection service configured for Phase 2 pipeline.</string>
+</resources>
