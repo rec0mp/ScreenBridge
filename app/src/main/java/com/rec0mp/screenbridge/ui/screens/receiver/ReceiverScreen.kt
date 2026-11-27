@@ -48,6 +48,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -153,19 +155,38 @@ fun ReceiverScreen(
         isFullscreen = uiState.isFullscreen,
       )
 
+    // Keep SurfaceViewRenderer alive across inline <-> fullscreen transitions
+    val movableViewport =
+      remember {
+        movableContentOf<ViewportRenderParams> { params ->
+          StreamViewportSurface(
+            envInfo = params.envInfo,
+            connectionState = params.connectionState,
+            signalingPort = params.signalingPort,
+            remoteVideoTrack = params.remoteVideoTrack,
+            remoteSenderName = params.remoteSenderName,
+            eglContext = params.eglContext,
+            onToggleFullscreen = params.onToggleFullscreen,
+            modifier = params.modifier,
+          )
+        }
+      }
+
     if (uiState.isFullscreen) {
       Box(
         modifier = Modifier.fillMaxSize().background(ObsidianBg).testTag("receiver_fullscreen_box"),
       ) {
-        StreamViewportSurface(
-          envInfo = envInfo,
-          connectionState = uiState.connectionState,
-          signalingPort = uiState.settings.signalingPort,
-          remoteVideoTrack = uiState.remoteVideoTrack,
-          remoteSenderName = uiState.remoteSenderName,
-          eglContext = viewModel.eglContext,
-          onToggleFullscreen = viewModel::toggleFullscreen,
-          modifier = Modifier.fillMaxSize(),
+        movableViewport(
+          ViewportRenderParams(
+            envInfo = envInfo,
+            connectionState = uiState.connectionState,
+            signalingPort = uiState.settings.signalingPort,
+            remoteVideoTrack = uiState.remoteVideoTrack,
+            remoteSenderName = uiState.remoteSenderName,
+            eglContext = viewModel.eglContext,
+            onToggleFullscreen = viewModel::toggleFullscreen,
+            modifier = Modifier.fillMaxSize(),
+          ),
         )
       }
     } else {
@@ -187,7 +208,7 @@ fun ReceiverScreen(
                 color = MaterialTheme.colorScheme.onBackground,
               )
               Text(
-                text = "Target: Samsung Galaxy S10 • Samsung DeX & Resizable TV Window",
+                text = "Samsung DeX & Resizable TV Window • Works on S10 or S25",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -204,15 +225,17 @@ fun ReceiverScreen(
         }
 
         item {
-          StreamViewportSurface(
-            envInfo = envInfo,
-            connectionState = uiState.connectionState,
-            signalingPort = uiState.settings.signalingPort,
-            remoteVideoTrack = uiState.remoteVideoTrack,
-            remoteSenderName = uiState.remoteSenderName,
-            eglContext = viewModel.eglContext,
-            onToggleFullscreen = viewModel::toggleFullscreen,
-            modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+          movableViewport(
+            ViewportRenderParams(
+              envInfo = envInfo,
+              connectionState = uiState.connectionState,
+              signalingPort = uiState.settings.signalingPort,
+              remoteVideoTrack = uiState.remoteVideoTrack,
+              remoteSenderName = uiState.remoteSenderName,
+              eglContext = viewModel.eglContext,
+              onToggleFullscreen = viewModel::toggleFullscreen,
+              modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+            ),
           )
         }
 
@@ -354,7 +377,7 @@ fun ReceiverScreen(
                   }
                 } else {
                   Button(
-                    onClick = viewModel::startReceiver,
+                    onClick = { viewModel.startReceiver(context) },
                     modifier =
                       Modifier.weight(1f).height(48.dp).testTag("receiver_listen_button"),
                   ) {
@@ -381,7 +404,13 @@ fun ReceiverScreen(
                   modifier = Modifier.size(15.dp),
                 )
                 Text(
-                  text = "Video Only (Phase 2) • Hardware H.264 Decoder • Resize DeX window freely",
+                  text =
+                    "Video Only • Decoder: ${uiState.streamStats.decoderImplementation}" +
+                      if (uiState.streamStats.sessionId.isNotEmpty()) {
+                        " • ${uiState.streamStats.sessionId}"
+                      } else {
+                        ""
+                      },
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -513,6 +542,17 @@ private fun StreamViewportSurface(
     }
   }
 }
+
+private data class ViewportRenderParams(
+  val envInfo: ReceiverEnvironmentInfo,
+  val connectionState: ConnectionState,
+  val signalingPort: Int,
+  val remoteVideoTrack: VideoTrack?,
+  val remoteSenderName: String?,
+  val eglContext: EglBase.Context,
+  val onToggleFullscreen: () -> Unit,
+  val modifier: Modifier,
+)
 
 private tailrec fun Context.findActivity(): Activity? =
   when (this) {

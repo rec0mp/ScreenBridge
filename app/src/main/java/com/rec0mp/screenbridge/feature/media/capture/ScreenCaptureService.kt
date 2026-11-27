@@ -18,6 +18,7 @@ import com.rec0mp.screenbridge.R
 import com.rec0mp.screenbridge.ScreenBridgeApplication
 import com.rec0mp.screenbridge.core.model.DiscoveredPeer
 import com.rec0mp.screenbridge.core.model.TransportMode
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,14 +26,16 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Foreground service with foregroundServiceType="mediaProjection" (Android 14+ compliant).
- * Always enters foreground state BEFORE acquiring MediaProjection via WebRtcEngine.
+ * Foreground service with foregroundServiceType="mediaProjection".
+ * Runs session work on Dispatchers.IO and enters foreground BEFORE acquiring MediaProjection.
  */
 class ScreenCaptureService : Service() {
 
-  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val isStopping = AtomicBoolean(false)
   private var sessionJob: Job? = null
 
   private val appContainer by lazy {
@@ -43,11 +46,12 @@ class ScreenCaptureService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP_PROJECTION) {
-      Log.i(TAG, "ScreenCaptureService received stop action")
+      Log.i(TAG, "ScreenCaptureService received ACTION_STOP_PROJECTION")
       stopProjectionAndSelf()
       return START_NOT_STICKY
     }
 
+    isStopping.set(false)
     ensureNotificationChannel()
     val peerName = intent?.getStringExtra(EXTRA_PEER_NAME)
     val notification = buildNotification(peerName)
@@ -87,9 +91,12 @@ class ScreenCaptureService : Service() {
       return START_NOT_STICKY
     }
 
+    isServiceRunning.set(true)
     sessionJob?.cancel()
     sessionJob =
       serviceScope.launch {
+        appContainer.discoveryEngine.stopAdvertising()
+        appContainer.discoveryEngine.stopDiscovery()
         val settings = appContainer.settingsRepository.settings.first()
         val result =
           appContainer.webRtcEngine.startSenderSession(
@@ -97,14 +104,13 @@ class ScreenCaptureService : Service() {
             consentData = consentIntent,
             settings = settings,
             onProjectionRevoked = {
-              Log.w(TAG, "Projection revoked by system; stopping ScreenCaptureService")
-              serviceScope.launch { stopProjectionAndSelf() }
+              Log.w(TAG, "MediaProjection revoked by system; shutting down ScreenCaptureService")
+              stopProjectionAndSelf()
             },
           )
         if (result.isFailure) {
           Log.e(TAG, "Sender WebRTC session failed to start", result.exceptionOrNull())
-          stopForeground(STOP_FOREGROUND_REMOVE)
-          stopSelf()
+          stopProjectionAndSelf()
         }
       }
 
@@ -117,19 +123,32 @@ class ScreenCaptureService : Service() {
   }
 
   override fun onDestroy() {
+    isServiceRunning.set(false)
+    if (isStopping.compareAndSet(false, true)) {
+      sessionJob?.cancel()
+      appContainer.mediaProjectionController.clear()
+      CoroutineScope(Dispatchers.IO).launch {
+        appContainer.webRtcEngine.stopSession()
+      }
+    }
     serviceScope.cancel()
     super.onDestroy()
   }
 
   private fun stopProjectionAndSelf() {
+    if (!isStopping.compareAndSet(false, true)) return
+    isServiceRunning.set(false)
+    appContainer.mediaProjectionController.clear()
     sessionJob?.cancel()
     sessionJob = null
-    appContainer.mediaProjectionController.clear()
+
     CoroutineScope(Dispatchers.IO).launch {
-      appContainer.webRtcEngine.stopSession()
+      withTimeoutOrNull(3_000L) {
+        appContainer.webRtcEngine.stopSession()
+      }
+      stopForeground(STOP_FOREGROUND_REMOVE)
+      stopSelf()
     }
-    stopForeground(STOP_FOREGROUND_REMOVE)
-    stopSelf()
   }
 
   private fun ensureNotificationChannel() {
@@ -196,6 +215,8 @@ class ScreenCaptureService : Service() {
     private const val EXTRA_PEER_HOST = "extra_peer_host"
     private const val EXTRA_PEER_PORT = "extra_peer_port"
 
+    private val isServiceRunning = AtomicBoolean(false)
+
     fun start(context: Context, peer: DiscoveredPeer) {
       val intent =
         Intent(context, ScreenCaptureService::class.java).apply {
@@ -209,11 +230,13 @@ class ScreenCaptureService : Service() {
     }
 
     fun stop(context: Context) {
-      val intent =
-        Intent(context, ScreenCaptureService::class.java).apply {
-          action = ACTION_STOP_PROJECTION
+      if (isServiceRunning.get()) {
+        runCatching {
+          context.stopService(Intent(context, ScreenCaptureService::class.java))
+        }.onFailure { err ->
+          Log.w(TAG, "ScreenCaptureService.stopService warning: ${err.message}")
         }
-      context.startService(intent)
+      }
     }
   }
 }

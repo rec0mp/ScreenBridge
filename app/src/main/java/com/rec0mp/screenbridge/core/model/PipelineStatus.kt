@@ -22,9 +22,12 @@ data class StreamStats(
   val bitrateKbps: Int = 0,
   val targetBitrateMbps: Int = 6,
   val codec: String = "H.264",
+  val encoderImplementation: String = "Hardware H.264",
+  val decoderImplementation: String = "Hardware H.264",
   val packetLossPercent: Double = 0.0,
   val rttMs: Long = 0L,
   val fallbackTier: Int = 0,
+  val sessionId: String = "",
 )
 
 data class ModuleArchitectureStatus(

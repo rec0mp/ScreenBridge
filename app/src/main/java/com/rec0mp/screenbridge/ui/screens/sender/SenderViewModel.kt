@@ -14,6 +14,7 @@ import com.rec0mp.screenbridge.core.model.DiscoveryState
 import com.rec0mp.screenbridge.core.model.StreamStats
 import com.rec0mp.screenbridge.feature.media.capture.ScreenCaptureService
 import com.rec0mp.screenbridge.feature.media.capture.SenderCapabilities
+import com.rec0mp.screenbridge.feature.webrtc.SessionRole
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -47,6 +48,7 @@ class SenderViewModel(
 
   private val selectedPeerFlow = MutableStateFlow<DiscoveredPeer?>(null)
   private val localValidationError = MutableStateFlow<String?>(null)
+  @Volatile private var pendingConsentPeer: DiscoveredPeer? = null
 
   private val coreFlow =
     combine(
@@ -98,6 +100,11 @@ class SenderViewModel(
 
   fun startDiscovery() {
     localValidationError.value = null
+    // Symmetrical role cleanup: stop Receiver advertising/server if previously active
+    appContainer.discoveryEngine.stopAdvertising()
+    if (appContainer.webRtcEngine.activeRole.value == SessionRole.RECEIVER) {
+      viewModelScope.launch { appContainer.webRtcEngine.stopSession() }
+    }
     appContainer.discoveryEngine.startDiscovery()
     appContainer.webRtcEngine.updateDiscoverySearching(true)
   }
@@ -123,10 +130,19 @@ class SenderViewModel(
     selectedPeerFlow.value = peer
   }
 
-  fun createScreenCaptureConsentIntent(): Intent =
-    appContainer.mediaProjectionController.createScreenCaptureIntent()
+  fun prepareConsentAndCreateIntent(): Intent? {
+    val target = uiState.value.selectedPeer
+    if (target == null) {
+      localValidationError.value = "Select a discovered Receiver or set a manual Receiver IP first."
+      return null
+    }
+    pendingConsentPeer = target
+    selectedPeerFlow.value = target
+    return appContainer.mediaProjectionController.createScreenCaptureIntent()
+  }
 
   fun handleConsentFailure(message: String) {
+    pendingConsentPeer = null
     localValidationError.value = message
   }
 
@@ -135,7 +151,9 @@ class SenderViewModel(
     resultCode: Int,
     data: Intent?,
   ) {
-    val targetPeer = uiState.value.selectedPeer
+    val targetPeer = pendingConsentPeer ?: uiState.value.selectedPeer
+    pendingConsentPeer = null
+
     if (targetPeer == null) {
       localValidationError.value = "Select a discovered Receiver or enter its Wi-Fi IP first."
       return
@@ -148,6 +166,7 @@ class SenderViewModel(
     }
 
     localValidationError.value = null
+    appContainer.discoveryEngine.stopAdvertising()
     appContainer.discoveryEngine.stopDiscovery()
     appContainer.mediaProjectionController.storeConsentResult(resultCode, data)
     ScreenCaptureService.start(context.applicationContext, targetPeer)

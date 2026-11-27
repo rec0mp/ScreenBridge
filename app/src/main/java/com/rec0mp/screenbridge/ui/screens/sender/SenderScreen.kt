@@ -92,8 +92,9 @@ fun SenderScreen(
     rememberLauncherForActivityResult(
       contract = ActivityResultContracts.RequestPermission(),
     ) {
+      val consentIntent = viewModel.prepareConsentAndCreateIntent() ?: return@rememberLauncherForActivityResult
       runCatching {
-        projectionLauncher.launch(viewModel.createScreenCaptureConsentIntent())
+        projectionLauncher.launch(consentIntent)
       }.onFailure { err ->
         viewModel.handleConsentFailure(err.message ?: "Unable to launch screen capture consent")
       }
@@ -111,8 +112,9 @@ fun SenderScreen(
     ) {
       notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     } else {
+      val consentIntent = viewModel.prepareConsentAndCreateIntent() ?: return
       runCatching {
-        projectionLauncher.launch(viewModel.createScreenCaptureConsentIntent())
+        projectionLauncher.launch(consentIntent)
       }.onFailure { err ->
         viewModel.handleConsentFailure(err.message ?: "Unable to launch screen capture consent")
       }
@@ -141,7 +143,7 @@ fun SenderScreen(
               color = MaterialTheme.colorScheme.onBackground,
             )
             Text(
-              text = "Target: Samsung Galaxy S25 • MediaProjection + HW H.264",
+              text = "MediaProjection + HW H.264 • Works on Galaxy S25 or S10",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -419,7 +421,8 @@ fun SenderScreen(
 
             Text(
               text =
-                "Video Only (Phase 2) • Adaptive fallback: 1080p→900p→720p (${if (uiState.settings.adaptiveFallbackEnabled) "Enabled" else "Off"}) • RTT ${stats.rttMs} ms",
+                "Video Only • Enc: ${stats.encoderImplementation} • Adaptive: ${if (uiState.settings.adaptiveFallbackEnabled) "On" else "Off"} • RTT ${stats.rttMs} ms" +
+                  if (stats.sessionId.isNotEmpty()) " • ${stats.sessionId}" else "",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

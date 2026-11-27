@@ -8,6 +8,8 @@ import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,14 +27,28 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 sealed interface SignalingEvent {
-  data class MessageReceived(val message: SignalingMessage) : SignalingEvent
-  data class PeerDisconnected(val reason: String) : SignalingEvent
-  data class Error(val message: String) : SignalingEvent
+  val connectionId: Long
+
+  data class MessageReceived(override val connectionId: Long, val message: SignalingMessage) : SignalingEvent
+  data class PeerDisconnected(override val connectionId: Long, val reason: String) : SignalingEvent
+  data class Error(override val connectionId: Long, val message: String) : SignalingEvent
+}
+
+/**
+ * Pure Kotlin helper that validates whether a SignalingEvent belongs to the
+ * currently active socket connection (preventing stale socket close events from
+ * tearing down a newer session).
+ */
+object SignalingEventGuard {
+  fun isForActiveConnection(event: SignalingEvent, activeConnectionId: Long): Boolean =
+    activeConnectionId > 0L && event.connectionId == activeConnectionId
 }
 
 class SignalingServer {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val writeMutex = Mutex()
+  private val connectionIdSeq = AtomicLong(0L)
+  private val activeConnectionId = AtomicLong(0L)
 
   private var serverSocket: ServerSocket? = null
   private var activeClientSocket: Socket? = null
@@ -46,7 +62,10 @@ class SignalingServer {
   private val _isClientConnected = MutableStateFlow(false)
   val isClientConnected: StateFlow<Boolean> = _isClientConnected.asStateFlow()
 
-  private val _events = MutableSharedFlow<SignalingEvent>(extraBufferCapacity = 64)
+  val currentConnectionId: Long
+    get() = activeConnectionId.get()
+
+  private val _events = MutableSharedFlow<SignalingEvent>(extraBufferCapacity = 128)
   val events: SharedFlow<SignalingEvent> = _events.asSharedFlow()
 
   suspend fun start(port: Int): Result<Unit> =
@@ -82,33 +101,43 @@ class SignalingServer {
     }
 
   private fun handleAcceptedClient(client: Socket) {
-    closeActiveClient()
+    closeActiveClient(emitDisconnect = false)
+    val connId = connectionIdSeq.incrementAndGet()
+    val intentionallyClosed = AtomicBoolean(false)
+    activeConnectionId.set(connId)
     activeClientSocket = client
     client.tcpNoDelay = true
+    client.keepAlive = true
     activeWriter = BufferedWriter(OutputStreamWriter(client.getOutputStream(), Charsets.UTF_8))
     _isClientConnected.value = true
     val remoteAddr = client.inetAddress?.hostAddress ?: "unknown"
-    Log.i(TAG, "SignalingServer accepted sender from $remoteAddr:${client.port}")
+    Log.i(TAG, "SignalingServer accepted sender #$connId from $remoteAddr:${client.port}")
 
     readJob =
       scope.launch {
         try {
           val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
-          while (isActive && !client.isClosed) {
+          while (isActive && !client.isClosed && activeConnectionId.get() == connId) {
             val line = reader.readLine() ?: break
             SignalingCodec.decode(line)
-              .onSuccess { message -> _events.tryEmit(SignalingEvent.MessageReceived(message)) }
+              .onSuccess { message ->
+                _events.tryEmit(SignalingEvent.MessageReceived(connId, message))
+              }
               .onFailure { err ->
-                Log.w(TAG, "Ignoring malformed signaling message: ${err.message}")
+                Log.w(TAG, "Ignoring malformed signaling message on #$connId: ${err.message}")
               }
           }
         } catch (err: Exception) {
-          if (isActive && !client.isClosed) {
-            Log.w(TAG, "SignalingServer read error: ${err.message}")
+          if (isActive && !client.isClosed && activeConnectionId.get() == connId) {
+            Log.w(TAG, "SignalingServer read error on #$connId: ${err.message}")
           }
         } finally {
-          _isClientConnected.value = false
-          _events.tryEmit(SignalingEvent.PeerDisconnected("Sender signaling socket closed"))
+          if (activeConnectionId.get() == connId && !intentionallyClosed.get()) {
+            _isClientConnected.value = false
+            _events.tryEmit(
+              SignalingEvent.PeerDisconnected(connId, "Sender signaling socket closed"),
+            )
+          }
         }
       }
   }
@@ -129,7 +158,8 @@ class SignalingServer {
       }
     }
 
-  private fun closeActiveClient() {
+  private fun closeActiveClient(emitDisconnect: Boolean = false) {
+    val prevId = activeConnectionId.getAndSet(0L)
     readJob?.cancel()
     readJob = null
     runCatching { activeWriter?.close() }
@@ -137,12 +167,15 @@ class SignalingServer {
     runCatching { activeClientSocket?.close() }
     activeClientSocket = null
     _isClientConnected.value = false
+    if (emitDisconnect && prevId > 0L) {
+      _events.tryEmit(SignalingEvent.PeerDisconnected(prevId, "Closed receiver client socket"))
+    }
   }
 
   fun stop() {
     acceptJob?.cancel()
     acceptJob = null
-    closeActiveClient()
+    closeActiveClient(emitDisconnect = false)
     runCatching { serverSocket?.close() }
     serverSocket = null
     _isListening.value = false
@@ -157,6 +190,8 @@ class SignalingServer {
 class SignalingClient {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val writeMutex = Mutex()
+  private val connectionIdSeq = AtomicLong(0L)
+  private val activeConnectionId = AtomicLong(0L)
 
   private var socket: Socket? = null
   private var writer: BufferedWriter? = null
@@ -165,44 +200,58 @@ class SignalingClient {
   private val _isConnected = MutableStateFlow(false)
   val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
-  private val _events = MutableSharedFlow<SignalingEvent>(extraBufferCapacity = 64)
+  val currentConnectionId: Long
+    get() = activeConnectionId.get()
+
+  private val _events = MutableSharedFlow<SignalingEvent>(extraBufferCapacity = 128)
   val events: SharedFlow<SignalingEvent> = _events.asSharedFlow()
 
-  suspend fun connect(host: String, port: Int, timeoutMs: Int = 5_000): Result<Unit> =
+  suspend fun connect(host: String, port: Int, timeoutMs: Int = 5_000): Result<Long> =
     withContext(Dispatchers.IO) {
       disconnect()
       runCatching {
         val sock = Socket()
         sock.connect(InetSocketAddress(host, port), timeoutMs)
         sock.tcpNoDelay = true
+        sock.keepAlive = true
+        val connId = connectionIdSeq.incrementAndGet()
+        activeConnectionId.set(connId)
         socket = sock
         writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
         _isConnected.value = true
-        Log.i(TAG, "SignalingClient connected to $host:$port")
+        Log.i(TAG, "SignalingClient connected #$connId to $host:$port")
 
         readJob =
           scope.launch {
             try {
               val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-              while (isActive && !sock.isClosed) {
+              while (isActive && !sock.isClosed && activeConnectionId.get() == connId) {
                 val line = reader.readLine() ?: break
                 SignalingCodec.decode(line)
-                  .onSuccess { message -> _events.tryEmit(SignalingEvent.MessageReceived(message)) }
+                  .onSuccess { message ->
+                    _events.tryEmit(SignalingEvent.MessageReceived(connId, message))
+                  }
                   .onFailure { err ->
-                    Log.w(TAG, "Ignoring malformed receiver message: ${err.message}")
+                    Log.w(TAG, "Ignoring malformed receiver message on #$connId: ${err.message}")
                   }
               }
             } catch (err: Exception) {
-              if (isActive && !sock.isClosed) {
-                Log.w(TAG, "SignalingClient read error: ${err.message}")
+              if (isActive && !sock.isClosed && activeConnectionId.get() == connId) {
+                Log.w(TAG, "SignalingClient read error on #$connId: ${err.message}")
               }
             } finally {
-              _isConnected.value = false
-              _events.tryEmit(SignalingEvent.PeerDisconnected("Receiver signaling socket closed"))
+              if (activeConnectionId.get() == connId) {
+                _isConnected.value = false
+                _events.tryEmit(
+                  SignalingEvent.PeerDisconnected(connId, "Receiver signaling socket closed"),
+                )
+              }
             }
           }
+        connId
       }.onFailure { error ->
         Log.e(TAG, "SignalingClient failed to connect to $host:$port", error)
+        activeConnectionId.set(0L)
         _isConnected.value = false
       }
     }
@@ -224,6 +273,7 @@ class SignalingClient {
     }
 
   fun disconnect() {
+    activeConnectionId.set(0L)
     readJob?.cancel()
     readJob = null
     runCatching { writer?.close() }

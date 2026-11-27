@@ -26,7 +26,7 @@ data class StreamingProfile(
 }
 
 /**
- * Adaptive resolution & bitrate ladder for ScreenBridge video streaming.
+ * Adaptive resolution & safe bitrate ladder for ScreenBridge video streaming.
  *
  * Supported tiers:
  * - Tier 0: 1920 × 1080 @ 30 FPS (6 Mbps default)
@@ -41,6 +41,8 @@ object ResolutionFallbackPolicy {
       StreamingProfile(width = 1600, height = 900, fps = 30, targetBitrateBps = 4_500_000, tierIndex = 1),
       StreamingProfile(width = 1280, height = 720, fps = 30, targetBitrateBps = 3_000_000, tierIndex = 2),
     )
+
+  const val MIN_BITRATE_BPS = 2_000_000
 
   fun initialProfile(
     preferredWidth: Int,
@@ -75,11 +77,156 @@ object ResolutionFallbackPolicy {
     return candidate.copy(targetBitrateBps = cappedBps)
   }
 
-  fun shouldStepDown(packetLossPercent: Double, rttMs: Long): Boolean =
-    packetLossPercent >= 4.0 || rttMs >= 220L
+  fun reduceBitrateInPlace(current: StreamingProfile): StreamingProfile? {
+    val stepped = (current.targetBitrateBps * 3) / 4
+    val minForTier = (DEFAULT_LADDER[current.tierIndex].targetBitrateBps / 2).coerceAtLeast(MIN_BITRATE_BPS)
+    val nextBps = stepped.coerceAtLeast(minForTier)
+    return if (nextBps < current.targetBitrateBps - 250_000) {
+      current.copy(targetBitrateBps = nextBps)
+    } else {
+      null
+    }
+  }
 
-  fun shouldStepUp(packetLossPercent: Double, rttMs: Long): Boolean =
-    packetLossPercent < 0.5 && rttMs in 1L..75L
+  fun restoreBitrateInPlace(current: StreamingProfile, ceilingBitrateMbps: Int): StreamingProfile? {
+    val tierMax = minOf(DEFAULT_LADDER[current.tierIndex].targetBitrateBps, ceilingBitrateMbps * 1_000_000)
+    if (current.targetBitrateBps >= tierMax) return null
+    val raised = (current.targetBitrateBps + 500_000).coerceAtMost(tierMax)
+    return if (raised > current.targetBitrateBps) {
+      current.copy(targetBitrateBps = raised)
+    } else {
+      null
+    }
+  }
+
+  fun shouldStepDown(
+    packetLossPercent: Double,
+    rttMs: Long,
+    actualFps: Int = 30,
+    targetFps: Int = 30,
+  ): Boolean {
+    val networkCongested = packetLossPercent >= 5.0 || rttMs >= 250L
+    val encoderOverloaded = actualFps in 1..((targetFps * 6) / 10)
+    return networkCongested || encoderOverloaded
+  }
+
+  fun shouldStepUp(packetLossPercent: Double, rttMs: Long, actualFps: Int = 30, targetFps: Int = 30): Boolean =
+    packetLossPercent < 0.5 && rttMs in 1L..70L && (actualFps == 0 || actualFps >= (targetFps * 85) / 100)
+}
+
+sealed interface AdaptationDecision {
+  data object Hold : AdaptationDecision
+  data class AdjustBitrateOnly(val profile: StreamingProfile, val reason: String) : AdaptationDecision
+  data class ChangeResolution(val profile: StreamingProfile, val reason: String) : AdaptationDecision
+}
+
+/**
+ * Hysteresis + cooldown controller that prioritizes safe bitrate adjustments over
+ * disruptive VirtualDisplay/MediaCodec resolution changes.
+ */
+class AdaptiveQualityController(
+  private val ceilingWidth: Int,
+  private val ceilingBitrateMbps: Int,
+  private val resolutionCooldownMs: Long = 20_000L,
+) {
+  private var consecutiveDegradedSamples = 0
+  private var consecutiveHealthySamples = 0
+  private var lastResolutionChangeMs = 0L
+
+  fun evaluate(
+    current: StreamingProfile,
+    packetLossPercent: Double,
+    rttMs: Long,
+    actualFps: Int,
+    nowMs: Long,
+  ): AdaptationDecision {
+    val isDegraded =
+      ResolutionFallbackPolicy.shouldStepDown(
+        packetLossPercent = packetLossPercent,
+        rttMs = rttMs,
+        actualFps = actualFps,
+        targetFps = current.fps,
+      )
+
+    if (isDegraded) {
+      consecutiveDegradedSamples++
+      consecutiveHealthySamples = 0
+
+      // First react safely by lowering bitrate after 2 degraded samples (~4s) without resetting VirtualDisplay
+      if (consecutiveDegradedSamples == 2) {
+        ResolutionFallbackPolicy.reduceBitrateInPlace(current)?.let { lowered ->
+          return AdaptationDecision.AdjustBitrateOnly(
+            profile = lowered,
+            reason = "bitrate step-down (loss=${"%.1f".format(packetLossPercent)}%, rtt=${rttMs}ms, fps=$actualFps)",
+          )
+        }
+      }
+
+      // Only step down resolution after sustained congestion (4 samples ~8s) and outside cooldown
+      val cooldownElapsed =
+        lastResolutionChangeMs == 0L || (nowMs - lastResolutionChangeMs) >= resolutionCooldownMs
+      if (consecutiveDegradedSamples >= 4 && cooldownElapsed) {
+        val next = ResolutionFallbackPolicy.stepDown(current)
+        if (next != null) {
+          consecutiveDegradedSamples = 0
+          lastResolutionChangeMs = nowMs
+          return AdaptationDecision.ChangeResolution(
+            profile = next,
+            reason = "sustained overload (loss=${"%.1f".format(packetLossPercent)}%, rtt=${rttMs}ms, fps=$actualFps)",
+          )
+        }
+      }
+      return AdaptationDecision.Hold
+    }
+
+    val isHealthy =
+      ResolutionFallbackPolicy.shouldStepUp(
+        packetLossPercent = packetLossPercent,
+        rttMs = rttMs,
+        actualFps = actualFps,
+        targetFps = current.fps,
+      )
+
+    if (isHealthy) {
+      consecutiveHealthySamples++
+      consecutiveDegradedSamples = 0
+
+      // Restore bitrate gently within current resolution first
+      if (consecutiveHealthySamples % 3 == 0) {
+        ResolutionFallbackPolicy.restoreBitrateInPlace(current, ceilingBitrateMbps)?.let { raised ->
+          return AdaptationDecision.AdjustBitrateOnly(
+            profile = raised,
+            reason = "healthy link bitrate recovery",
+          )
+        }
+      }
+
+      val cooldownElapsed =
+        lastResolutionChangeMs == 0L || (nowMs - lastResolutionChangeMs) >= resolutionCooldownMs
+      if (consecutiveHealthySamples >= 10 && cooldownElapsed) {
+        val up = ResolutionFallbackPolicy.stepUp(current, ceilingWidth, ceilingBitrateMbps)
+        if (up != null) {
+          consecutiveHealthySamples = 0
+          lastResolutionChangeMs = nowMs
+          return AdaptationDecision.ChangeResolution(
+            profile = up,
+            reason = "sustained healthy link recovery",
+          )
+        }
+      }
+      return AdaptationDecision.Hold
+    }
+
+    consecutiveDegradedSamples = 0
+    consecutiveHealthySamples = 0
+    return AdaptationDecision.Hold
+  }
+
+  fun reset() {
+    consecutiveDegradedSamples = 0
+    consecutiveHealthySamples = 0
+    lastResolutionChangeMs = 0L
+  }
 }
 
 object H264Encoder {
@@ -90,6 +237,10 @@ object H264Encoder {
 
   fun hasHardwareH264Decoder(): Boolean = findHardwareCodec(isEncoder = false) != null
 
+  fun findHardwareH264EncoderName(): String = findHardwareCodec(isEncoder = true) ?: "Software/Auto"
+
+  fun findHardwareH264DecoderName(): String = findHardwareCodec(isEncoder = false) ?: "Software/Auto"
+
   fun describeHardwareH264Support(): String {
     val enc = findHardwareCodec(isEncoder = true)
     val dec = findHardwareCodec(isEncoder = false)
@@ -98,10 +249,11 @@ object H264Encoder {
 
   fun createVideoEncoderFactory(eglContext: EglBase.Context): VideoEncoderFactory {
     Log.i(TAG, "Configuring WebRTC VideoEncoderFactory (${describeHardwareH264Support()})")
+    // Constrained Baseline H.264 ensures symmetric hardware compatibility across Galaxy S10 (Exynos) and S25 (Snapdragon)
     return DefaultVideoEncoderFactory(
       eglContext,
       /* enableIntelVp8Encoder = */ false,
-      /* enableH264HighProfile = */ true,
+      /* enableH264HighProfile = */ false,
     )
   }
 

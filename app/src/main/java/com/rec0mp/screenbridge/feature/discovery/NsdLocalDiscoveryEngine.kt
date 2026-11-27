@@ -15,6 +15,7 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,8 +23,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 class NsdLocalDiscoveryEngine(
   private val context: Context,
@@ -234,16 +237,16 @@ class NsdLocalDiscoveryEngine(
       val callback =
         object : NsdManager.ServiceInfoCallback {
           override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
-            Log.w(TAG, "ServiceInfoCallback registration failed: $errorCode")
+            Log.w(TAG, "ServiceInfoCallback registration failed for ${serviceInfo.serviceName}: $errorCode")
           }
 
           override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
             val host =
               updatedInfo.hostAddresses
                 .filterIsInstance<Inet4Address>()
-                .firstOrNull()
+                .firstOrNull { !it.isLoopbackAddress }
                 ?.hostAddress
-                ?: updatedInfo.hostAddresses.firstOrNull()?.hostAddress
+                ?: updatedInfo.hostAddresses.firstOrNull { !it.isLinkLocalAddress }?.hostAddress
             if (host != null && updatedInfo.port > 0) {
               recordResolvedPeer(updatedInfo.serviceName, host, updatedInfo.port)
             }
@@ -265,21 +268,48 @@ class NsdLocalDiscoveryEngine(
     } else {
       scope.launch {
         resolveMutex.withLock {
+          resolveLegacyServiceAwait(serviceInfo)
+        }
+      }
+    }
+  }
+
+  private suspend fun resolveLegacyServiceAwait(serviceInfo: NsdServiceInfo) {
+    withTimeoutOrNull(4_000L) {
+      suspendCancellableCoroutine<Unit> { cont ->
+        runCatching {
           @Suppress("DEPRECATION")
           nsdManager.resolveService(
             serviceInfo,
             object : NsdManager.ResolveListener {
               override fun onResolveFailed(failedInfo: NsdServiceInfo, errorCode: Int) {
-                Log.w(TAG, "NSD resolve failed for ${failedInfo.serviceName}: $errorCode")
+                Log.w(TAG, "NSD resolve failed for ${failedInfo.serviceName}: errorCode=$errorCode")
+                if (cont.isActive) cont.resume(Unit)
               }
 
               override fun onServiceResolved(resolvedInfo: NsdServiceInfo) {
                 @Suppress("DEPRECATION")
-                val host = resolvedInfo.host?.hostAddress ?: return
-                recordResolvedPeer(resolvedInfo.serviceName, host, resolvedInfo.port)
+                val inetAddress = resolvedInfo.host
+                val host =
+                  if (inetAddress is Inet4Address && !inetAddress.isLoopbackAddress) {
+                    inetAddress.hostAddress
+                  } else if (inetAddress != null && !inetAddress.isLinkLocalAddress) {
+                    inetAddress.hostAddress
+                  } else {
+                    null
+                  }
+                if (host != null && resolvedInfo.port > 0) {
+                  recordResolvedPeer(resolvedInfo.serviceName, host, resolvedInfo.port)
+                } else {
+                  Log.w(TAG, "Ignoring resolved NSD service ${resolvedInfo.serviceName} with unusable host=$inetAddress")
+                }
+                if (cont.isActive) cont.resume(Unit)
               }
             },
           )
+        }.onFailure { error ->
+          Log.w(TAG, "Legacy NSD resolveService threw for ${serviceInfo.serviceName}: ${error.message}")
+          if (cont.isActive) cont.resume(Unit)
         }
       }
     }

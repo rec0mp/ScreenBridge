@@ -1,6 +1,8 @@
 package com.rec0mp.screenbridge.feature.webrtc
 
 import com.rec0mp.screenbridge.core.model.ConnectionState
+import com.rec0mp.screenbridge.core.model.StreamStats
+import java.util.UUID
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -107,7 +109,8 @@ object ConnectionStateMachine {
       ConnectionEvent.StartSearching ->
         when (current) {
           ConnectionState.DISCONNECTED,
-          ConnectionState.ERROR -> ConnectionState.SEARCHING
+          ConnectionState.ERROR,
+          ConnectionState.SEARCHING -> ConnectionState.SEARCHING
           else -> current
         }
       ConnectionEvent.StopSearching ->
@@ -126,5 +129,35 @@ object ConnectionStateMachine {
         if (current == ConnectionState.STREAMING) ConnectionState.CONNECTED else ConnectionState.DISCONNECTED
       ConnectionEvent.Disconnect -> ConnectionState.DISCONNECTED
       ConnectionEvent.Fail -> ConnectionState.ERROR
+    }
+}
+
+object SessionDiagnostics {
+  fun newSessionId(): String = "sb-${UUID.randomUUID().toString().take(8)}"
+
+  fun formatSummary(
+    role: String,
+    sessionId: String,
+    state: ConnectionState,
+    stats: StreamStats,
+    heapUsedMb: Long,
+    heapMaxMb: Long,
+    nativeAllocatedMb: Long,
+    reason: String? = null,
+  ): String =
+    buildString {
+      append("role=").append(role)
+      append(" session=").append(sessionId.ifEmpty { "none" })
+      append(" state=").append(state.name)
+      append(" res=").append(stats.width).append('x').append(stats.height)
+      append(" fps=").append(stats.fps)
+      append(" bitrate=").append(stats.bitrateKbps).append("kbps")
+      append(" enc=").append(stats.encoderImplementation)
+      append(" dec=").append(stats.decoderImplementation)
+      append(" memJvm=").append(heapUsedMb).append('/').append(heapMaxMb).append("MB")
+      append(" memNative=").append(nativeAllocatedMb).append("MB")
+      if (!reason.isNullOrBlank()) {
+        append(" reason=").append(reason)
+      }
     }
 }

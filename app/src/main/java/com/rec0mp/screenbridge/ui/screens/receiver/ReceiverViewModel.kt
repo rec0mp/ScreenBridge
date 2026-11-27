@@ -1,5 +1,6 @@
 package com.rec0mp.screenbridge.ui.screens.receiver
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -7,6 +8,7 @@ import com.rec0mp.screenbridge.core.di.AppContainer
 import com.rec0mp.screenbridge.core.model.ConnectionSettings
 import com.rec0mp.screenbridge.core.model.ConnectionState
 import com.rec0mp.screenbridge.core.model.StreamStats
+import com.rec0mp.screenbridge.feature.media.capture.ScreenCaptureService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -90,8 +92,11 @@ class ReceiverViewModel(
     localAddressesFlow.value = appContainer.discoveryEngine.getLocalIpv4Addresses()
   }
 
-  fun startReceiver() {
+  fun startReceiver(context: Context) {
     refreshLocalAddresses()
+    // Ensure symmetrical role switch: stop any active Sender service/discovery before hosting Receiver
+    ScreenCaptureService.stop(context.applicationContext)
+    appContainer.discoveryEngine.stopDiscovery()
     viewModelScope.launch {
       val current = uiState.value.settings
       val result = appContainer.webRtcEngine.startReceiverServer(current)

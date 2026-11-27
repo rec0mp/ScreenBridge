@@ -1,6 +1,7 @@
 package com.rec0mp.screenbridge.feature.webrtc
 
 import android.content.Intent
+import android.os.Debug
 import android.util.Log
 import com.rec0mp.screenbridge.core.model.ConnectionSettings
 import com.rec0mp.screenbridge.core.model.ConnectionState
@@ -8,8 +9,12 @@ import com.rec0mp.screenbridge.core.model.DiscoveredPeer
 import com.rec0mp.screenbridge.core.model.ImplementationPhase
 import com.rec0mp.screenbridge.core.model.ModuleArchitectureStatus
 import com.rec0mp.screenbridge.core.model.StreamStats
+import com.rec0mp.screenbridge.feature.media.capture.AdaptationDecision
+import com.rec0mp.screenbridge.feature.media.capture.AdaptiveQualityController
+import com.rec0mp.screenbridge.feature.media.capture.H264Encoder
 import com.rec0mp.screenbridge.feature.media.capture.ResolutionFallbackPolicy
 import com.rec0mp.screenbridge.feature.media.capture.StreamingProfile
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,6 +25,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.PeerConnection
@@ -64,7 +71,18 @@ class ScreenBridgeWebRtcEngine(
   private val signalingClient: SignalingClient = SignalingClient(),
 ) : WebRtcEngine {
 
-  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val exceptionHandler: CoroutineExceptionHandler =
+    CoroutineExceptionHandler { _, throwable ->
+      Log.e(TAG, "Uncaught coroutine failure in WebRtcEngine [session=$currentSessionId]", throwable)
+      scope.launch {
+        sessionMutex.withLock {
+          failSessionLocked(throwable.message ?: "Unexpected streaming error", throwable)
+        }
+      }
+    }
+
+  private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+  private val sessionMutex = Mutex()
 
   private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
   override val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -92,151 +110,207 @@ class ScreenBridgeWebRtcEngine(
       id = "webrtc",
       name = "WebRTC Transport Engine",
       modulePackage = "com.rec0mp.screenbridge.feature.webrtc",
-      targetHardware = "PeerConnection + Hardware H.264 + Local TCP Signaling",
+      targetHardware = "PeerConnection + Hardware H.264 + Bidirectional LAN Signaling",
       phase = ImplementationPhase.IMPLEMENTED,
       details =
-        "Real-time WebRTC video transport with local TCP JSON signaling (no cloud server) and adaptive 1080p/900p/720p H.264 fallback.",
+        "Symmetrical Sender/Receiver WebRTC transport over local TCP signaling with safe adaptive bitrate, 1080p/900p/720p H.264 fallback, and serialized cleanup.",
     )
 
   private var signalingJob: Job? = null
   private var statsJob: Job? = null
   private var activeSettings: ConnectionSettings = ConnectionSettings()
   private var currentProfile: StreamingProfile? = null
-  private var consecutivePoorSamples = 0
-  private var consecutiveHealthySamples = 0
+  private var qualityController: AdaptiveQualityController? = null
+  @Volatile private var currentSessionId: String = ""
+  @Volatile private var currentPcEpoch: Long = 0L
+  @Volatile private var activeSignalingConnId: Long = 0L
+  private var statsSampleCounter = 0
 
   override suspend fun startSenderSession(
     peer: DiscoveredPeer,
     consentData: Intent,
     settings: ConnectionSettings,
     onProjectionRevoked: () -> Unit,
-  ): Result<Unit> {
-    stopSessionInternal(sendDisconnect = false)
-    activeSettings = settings
-    _activeRole.value = SessionRole.SENDER
-    _remotePeerName.value = peer.displayName
-    _errorMessage.value = null
-    transitionState(ConnectionEvent.StartConnecting)
+  ): Result<Unit> =
+    sessionMutex.withLock {
+      stopSessionInternalLocked(sendDisconnect = false)
 
-    val initialProfile =
-      ResolutionFallbackPolicy.initialProfile(
-        preferredWidth = settings.resolutionPreset.width,
-        preferredHeight = settings.resolutionPreset.height,
-        preferredFps = settings.frameRatePreset.fps,
-        preferredBitrateMbps = settings.maxVideoBitrateMbps,
-      )
-    currentProfile = initialProfile
-    _streamStats.value =
-      StreamStats(
-        width = initialProfile.width,
-        height = initialProfile.height,
-        fps = initialProfile.fps,
-        targetBitrateMbps = initialProfile.targetBitrateMbps,
-        codec = "H.264",
-        fallbackTier = initialProfile.tierIndex,
-      )
+      val sessionId = SessionDiagnostics.newSessionId()
+      currentSessionId = sessionId
+      activeSettings = settings
+      _activeRole.value = SessionRole.SENDER
+      _remotePeerName.value = peer.displayName
+      _errorMessage.value = null
+      statsSampleCounter = 0
+      transitionState(ConnectionEvent.StartConnecting)
 
-    val connectResult = signalingClient.connect(peer.hostAddress, peer.port)
-    if (connectResult.isFailure) {
-      val msg = "Unable to reach ${peer.displayName} (${peer.hostAddress}:${peer.port})"
-      Log.e(TAG, msg, connectResult.exceptionOrNull())
-      failSession(msg)
-      return Result.failure(connectResult.exceptionOrNull() ?: IllegalStateException(msg))
-    }
+      val initialProfile =
+        ResolutionFallbackPolicy.initialProfile(
+          preferredWidth = settings.resolutionPreset.width,
+          preferredHeight = settings.resolutionPreset.height,
+          preferredFps = settings.frameRatePreset.fps,
+          preferredBitrateMbps = settings.maxVideoBitrateMbps,
+        )
+      currentProfile = initialProfile
+      qualityController =
+        AdaptiveQualityController(
+          ceilingWidth = settings.resolutionPreset.width,
+          ceilingBitrateMbps = settings.maxVideoBitrateMbps,
+        )
 
-    signalingJob =
-      scope.launch {
-        signalingClient.events.collect { event ->
-          handleSenderSignalingEvent(event)
-        }
+      val initialStats =
+        StreamStats(
+          width = initialProfile.width,
+          height = initialProfile.height,
+          fps = initialProfile.fps,
+          targetBitrateMbps = initialProfile.targetBitrateMbps,
+          codec = "H.264",
+          encoderImplementation = H264Encoder.findHardwareH264EncoderName(),
+          decoderImplementation = H264Encoder.findHardwareH264DecoderName(),
+          fallbackTier = initialProfile.tierIndex,
+          sessionId = sessionId,
+        )
+      _streamStats.value = initialStats
+      logDiagnostics("Sender session starting -> ${peer.hostAddress}:${peer.port}", initialStats)
+
+      val connectResult = signalingClient.connect(peer.hostAddress, peer.port)
+      if (connectResult.isFailure) {
+        val err = connectResult.exceptionOrNull()
+        val msg = "Unable to reach ${peer.displayName} (${peer.hostAddress}:${peer.port})"
+        failSessionLocked(msg, err)
+        return@withLock Result.failure(err ?: IllegalStateException(msg))
       }
 
-    return runCatching {
-      peerConnectionManager.createPeerConnection(
-        settings = settings,
-        callbacks =
-          object : PeerConnectionCallbacks {
-            override fun onIceCandidateGenerated(candidate: IceCandidate) {
-              scope.launch {
-                signalingClient.send(
-                  SignalingMessage.IceCandidate(
-                    sdpMid = candidate.sdpMid,
-                    sdpMLineIndex = candidate.sdpMLineIndex,
-                    candidate = candidate.sdp,
-                  ),
-                )
-              }
+      val connId = connectResult.getOrThrow()
+      activeSignalingConnId = connId
+
+      signalingJob =
+        scope.launch {
+          signalingClient.events.collect { event ->
+            if (!SignalingEventGuard.isForActiveConnection(event, activeSignalingConnId)) {
+              return@collect
             }
+            handleSenderSignalingEvent(sessionId, event)
+          }
+        }
 
-            override fun onConnectionStateChanged(state: PeerConnection.PeerConnectionState) {
-              handlePeerConnectionState(state, isSender = true)
-            }
+      return@withLock runCatching {
+        val epoch =
+          peerConnectionManager.createPeerConnection(
+            settings = settings,
+            callbacks =
+              object : PeerConnectionCallbacks {
+                override fun onIceCandidateGenerated(sessionEpoch: Long, candidate: IceCandidate) {
+                  if (sessionEpoch != currentPcEpoch) return
+                  scope.launch {
+                    signalingClient.send(
+                      SignalingMessage.IceCandidate(
+                        sdpMid = candidate.sdpMid,
+                        sdpMLineIndex = candidate.sdpMLineIndex,
+                        candidate = candidate.sdp,
+                      ),
+                    )
+                  }
+                }
 
-            override fun onRemoteVideoTrackReceived(videoTrack: VideoTrack?) = Unit
-          },
-      )
+                override fun onConnectionStateChanged(
+                  sessionEpoch: Long,
+                  state: PeerConnection.PeerConnectionState,
+                ) {
+                  if (sessionEpoch != currentPcEpoch) return
+                  scope.launch {
+                    handlePeerConnectionState(sessionId, sessionEpoch, state, isSender = true)
+                  }
+                }
 
-      peerConnectionManager.startScreenCapture(
-        consentData = consentData,
-        profile = initialProfile,
-        onProjectionRevoked = onProjectionRevoked,
-      )
+                override fun onRemoteVideoTrackReceived(sessionEpoch: Long, videoTrack: VideoTrack?) =
+                  Unit
+              },
+          )
+        currentPcEpoch = epoch
 
-      signalingClient.send(
-        SignalingMessage.Hello(
-          deviceName = settings.deviceName,
-          role = "sender",
-        ),
-      )
+        peerConnectionManager.startScreenCapture(
+          consentData = consentData,
+          profile = initialProfile,
+          onProjectionRevoked = onProjectionRevoked,
+        )
 
-      val offer = peerConnectionManager.createOffer(preferH264 = settings.hardwareH264Preferred)
-      val sent =
         signalingClient.send(
-          SignalingMessage.Offer(
-            sdp = offer.description,
-            senderName = settings.deviceName,
-            width = initialProfile.width,
-            height = initialProfile.height,
-            fps = initialProfile.fps,
-            targetBitrateMbps = initialProfile.targetBitrateMbps,
+          SignalingMessage.Hello(
+            deviceName = settings.deviceName,
+            role = "sender",
           ),
         )
-      if (!sent) {
-        throw IllegalStateException("Failed to transmit WebRTC offer to receiver")
-      }
-      startStatsLoop(isSender = true)
-    }.onFailure { err ->
-      Log.e(TAG, "Sender session startup failed", err)
-      failSession(err.message ?: "Failed to start screen capture")
-    }
-  }
 
-  override suspend fun startReceiverServer(settings: ConnectionSettings): Result<Unit> {
-    stopSessionInternal(sendDisconnect = false)
-    activeSettings = settings
-    _activeRole.value = SessionRole.RECEIVER
-    _remotePeerName.value = null
-    _remoteVideoTrack.value = null
-    _errorMessage.value = null
-    transitionState(ConnectionEvent.StartSearching)
-
-    val bindResult = signalingServer.start(settings.signalingPort)
-    if (bindResult.isFailure) {
-      val msg = "Failed to bind receiver signaling port ${settings.signalingPort}"
-      failSession(msg)
-      return Result.failure(bindResult.exceptionOrNull() ?: IllegalStateException(msg))
-    }
-
-    signalingJob =
-      scope.launch {
-        signalingServer.events.collect { event ->
-          handleReceiverSignalingEvent(event)
+        val offer = peerConnectionManager.createOffer(preferH264 = settings.hardwareH264Preferred)
+        val sent =
+          signalingClient.send(
+            SignalingMessage.Offer(
+              sdp = offer.description,
+              senderName = settings.deviceName,
+              width = initialProfile.width,
+              height = initialProfile.height,
+              fps = initialProfile.fps,
+              targetBitrateMbps = initialProfile.targetBitrateMbps,
+            ),
+          )
+        if (!sent) {
+          throw IllegalStateException("Failed to transmit WebRTC offer to receiver")
         }
+        startStatsLoop(sessionId = sessionId, isSender = true)
+      }.onFailure { err ->
+        failSessionLocked(err.message ?: "Failed to start screen capture", err)
+      }
+    }
+
+  override suspend fun startReceiverServer(settings: ConnectionSettings): Result<Unit> =
+    sessionMutex.withLock {
+      stopSessionInternalLocked(sendDisconnect = false)
+
+      val sessionId = SessionDiagnostics.newSessionId()
+      currentSessionId = sessionId
+      activeSettings = settings
+      _activeRole.value = SessionRole.RECEIVER
+      _remotePeerName.value = null
+      _remoteVideoTrack.value = null
+      _errorMessage.value = null
+      statsSampleCounter = 0
+      transitionState(ConnectionEvent.StartSearching)
+
+      val bindResult = signalingServer.start(settings.signalingPort)
+      if (bindResult.isFailure) {
+        val err = bindResult.exceptionOrNull()
+        val msg = "Failed to bind receiver signaling port ${settings.signalingPort}"
+        failSessionLocked(msg, err)
+        return@withLock Result.failure(err ?: IllegalStateException(msg))
       }
 
-    Log.i(TAG, "Receiver listening on port ${settings.signalingPort}")
-    return Result.success(Unit)
-  }
+      signalingJob =
+        scope.launch {
+          signalingServer.events.collect { event ->
+            val currentServerConn = signalingServer.currentConnectionId
+            if (currentServerConn > 0L && event.connectionId != currentServerConn) {
+              return@collect
+            }
+            handleReceiverSignalingEvent(sessionId, event)
+          }
+        }
+
+      val initialStats =
+        StreamStats(
+          width = settings.resolutionPreset.width,
+          height = settings.resolutionPreset.height,
+          fps = settings.frameRatePreset.fps,
+          targetBitrateMbps = settings.maxVideoBitrateMbps,
+          codec = "H.264",
+          encoderImplementation = H264Encoder.findHardwareH264EncoderName(),
+          decoderImplementation = H264Encoder.findHardwareH264DecoderName(),
+          sessionId = sessionId,
+        )
+      _streamStats.value = initialStats
+      logDiagnostics("Receiver listening on port ${settings.signalingPort}", initialStats)
+      Result.success(Unit)
+    }
 
   override fun updateDiscoverySearching(searching: Boolean) {
     if (_activeRole.value != SessionRole.NONE) return
@@ -255,15 +329,24 @@ class ScreenBridgeWebRtcEngine(
   }
 
   override suspend fun stopSession() {
-    stopSessionInternal(sendDisconnect = true)
+    sessionMutex.withLock {
+      stopSessionInternalLocked(sendDisconnect = true)
+    }
   }
 
-  private suspend fun stopSessionInternal(sendDisconnect: Boolean) {
+  private suspend fun stopSessionInternalLocked(sendDisconnect: Boolean) {
+    val previousRole = _activeRole.value
+    val previousSession = currentSessionId
+
+    // 1. Detach UI video sink BEFORE disposing native PeerConnection & VideoTrack
+    _remoteVideoTrack.value = null
     statsJob?.cancel()
     statsJob = null
+    currentPcEpoch = 0L
+    activeSignalingConnId = 0L
 
     if (sendDisconnect) {
-      when (_activeRole.value) {
+      when (previousRole) {
         SessionRole.SENDER -> signalingClient.send(SignalingMessage.Disconnect("Sender stopped sharing"))
         SessionRole.RECEIVER -> signalingServer.send(SignalingMessage.Disconnect("Receiver stopped"))
         SessionRole.NONE -> Unit
@@ -276,155 +359,175 @@ class ScreenBridgeWebRtcEngine(
     signalingServer.stop()
     peerConnectionManager.closeSessionResources()
 
-    _remoteVideoTrack.value = null
     _remotePeerName.value = null
     _activeRole.value = SessionRole.NONE
     currentProfile = null
-    consecutivePoorSamples = 0
-    consecutiveHealthySamples = 0
+    qualityController?.reset()
+    qualityController = null
+    currentSessionId = ""
     _streamStats.value =
       StreamStats(
         width = activeSettings.resolutionPreset.width,
         height = activeSettings.resolutionPreset.height,
         fps = activeSettings.frameRatePreset.fps,
         targetBitrateMbps = activeSettings.maxVideoBitrateMbps,
+        encoderImplementation = H264Encoder.findHardwareH264EncoderName(),
+        decoderImplementation = H264Encoder.findHardwareH264DecoderName(),
       )
     transitionState(ConnectionEvent.Disconnect)
+    if (previousRole != SessionRole.NONE) {
+      logDiagnostics("Session stopped (prevRole=$previousRole prevSession=$previousSession)", _streamStats.value)
+    }
   }
 
-  private suspend fun handleSenderSignalingEvent(event: SignalingEvent) {
-    when (event) {
-      is SignalingEvent.MessageReceived -> {
-        when (val msg = event.message) {
-          is SignalingMessage.Hello -> {
-            _remotePeerName.value = msg.deviceName
-          }
-          is SignalingMessage.Answer -> {
-            _remotePeerName.value = msg.receiverName
-            runCatching {
-              peerConnectionManager.setRemoteDescription(
-                SessionDescription(SessionDescription.Type.ANSWER, msg.sdp),
-              )
-              transitionState(ConnectionEvent.PeerConnected)
-            }.onFailure { err ->
-              Log.e(TAG, "Failed setting remote answer", err)
-              failSession(err.message ?: "Invalid receiver answer")
+  private suspend fun handleSenderSignalingEvent(sessionId: String, event: SignalingEvent) {
+    sessionMutex.withLock {
+      if (sessionId != currentSessionId || _activeRole.value != SessionRole.SENDER) return
+      when (event) {
+        is SignalingEvent.MessageReceived -> {
+          when (val msg = event.message) {
+            is SignalingMessage.Hello -> {
+              _remotePeerName.value = msg.deviceName
             }
-          }
-          is SignalingMessage.IceCandidate -> {
-            peerConnectionManager.addRemoteIceCandidate(
-              IceCandidate(msg.sdpMid, msg.sdpMLineIndex, msg.candidate),
-            )
-          }
-          is SignalingMessage.Disconnect -> {
-            Log.i(TAG, "Receiver disconnected: ${msg.reason}")
-            stopSessionInternal(sendDisconnect = false)
-          }
-          is SignalingMessage.Ping -> {
-            signalingClient.send(SignalingMessage.Pong(msg.timestampMs))
-          }
-          else -> Unit
-        }
-      }
-      is SignalingEvent.PeerDisconnected -> {
-        if (_activeRole.value == SessionRole.SENDER) {
-          failSession(event.reason)
-        }
-      }
-      is SignalingEvent.Error -> failSession(event.message)
-    }
-  }
-
-  private suspend fun handleReceiverSignalingEvent(event: SignalingEvent) {
-    when (event) {
-      is SignalingEvent.MessageReceived -> {
-        when (val msg = event.message) {
-          is SignalingMessage.Hello -> {
-            _remotePeerName.value = msg.deviceName
-            signalingServer.send(
-              SignalingMessage.Hello(
-                deviceName = activeSettings.deviceName,
-                role = "receiver",
-              ),
-            )
-          }
-          is SignalingMessage.Offer -> {
-            _remotePeerName.value = msg.senderName
-            _streamStats.value =
-              _streamStats.value.copy(
-                width = msg.width,
-                height = msg.height,
-                fps = msg.fps,
-                targetBitrateMbps = msg.targetBitrateMbps,
-              )
-            transitionState(ConnectionEvent.StartConnecting)
-            prepareReceiverPeerAndAnswer(msg)
-          }
-          is SignalingMessage.IceCandidate -> {
-            peerConnectionManager.addRemoteIceCandidate(
-              IceCandidate(msg.sdpMid, msg.sdpMLineIndex, msg.candidate),
-            )
-          }
-          is SignalingMessage.StreamMetadata -> {
-            _streamStats.value =
-              _streamStats.value.copy(
-                width = msg.width,
-                height = msg.height,
-                fps = msg.fps,
-                targetBitrateMbps = msg.targetBitrateMbps,
-                codec = msg.codec,
-                fallbackTier = msg.fallbackTier,
-              )
-          }
-          is SignalingMessage.Disconnect -> {
-            Log.i(TAG, "Sender disconnected: ${msg.reason}")
-            resetReceiverForNextSender()
-          }
-          is SignalingMessage.Ping -> {
-            signalingServer.send(SignalingMessage.Pong(msg.timestampMs))
-          }
-          else -> Unit
-        }
-      }
-      is SignalingEvent.PeerDisconnected -> {
-        if (_activeRole.value == SessionRole.RECEIVER) {
-          resetReceiverForNextSender()
-        }
-      }
-      is SignalingEvent.Error -> failSession(event.message)
-    }
-  }
-
-  private suspend fun prepareReceiverPeerAndAnswer(offer: SignalingMessage.Offer) {
-    runCatching {
-      peerConnectionManager.createPeerConnection(
-        settings = activeSettings,
-        callbacks =
-          object : PeerConnectionCallbacks {
-            override fun onIceCandidateGenerated(candidate: IceCandidate) {
-              scope.launch {
-                signalingServer.send(
-                  SignalingMessage.IceCandidate(
-                    sdpMid = candidate.sdpMid,
-                    sdpMLineIndex = candidate.sdpMLineIndex,
-                    candidate = candidate.sdp,
-                  ),
+            is SignalingMessage.Answer -> {
+              _remotePeerName.value = msg.receiverName
+              runCatching {
+                peerConnectionManager.setRemoteDescription(
+                  SessionDescription(SessionDescription.Type.ANSWER, msg.sdp),
                 )
+                transitionState(ConnectionEvent.PeerConnected)
+              }.onFailure { err ->
+                failSessionLocked(err.message ?: "Invalid receiver answer", err)
               }
             }
-
-            override fun onConnectionStateChanged(state: PeerConnection.PeerConnectionState) {
-              handlePeerConnectionState(state, isSender = false)
+            is SignalingMessage.IceCandidate -> {
+              peerConnectionManager.addRemoteIceCandidate(
+                IceCandidate(msg.sdpMid, msg.sdpMLineIndex, msg.candidate),
+              )
             }
+            is SignalingMessage.Disconnect -> {
+              Log.i(TAG, "Receiver disconnected [$sessionId]: ${msg.reason}")
+              stopSessionInternalLocked(sendDisconnect = false)
+            }
+            is SignalingMessage.Ping -> {
+              signalingClient.send(SignalingMessage.Pong(msg.timestampMs))
+            }
+            else -> Unit
+          }
+        }
+        is SignalingEvent.PeerDisconnected -> {
+          failSessionLocked(event.reason, null)
+        }
+        is SignalingEvent.Error -> failSessionLocked(event.message, null)
+      }
+    }
+  }
 
-            override fun onRemoteVideoTrackReceived(videoTrack: VideoTrack?) {
-              _remoteVideoTrack.value = videoTrack
-              if (videoTrack != null) {
-                transitionState(ConnectionEvent.StreamStarted)
+  private suspend fun handleReceiverSignalingEvent(sessionId: String, event: SignalingEvent) {
+    sessionMutex.withLock {
+      if (sessionId != currentSessionId || _activeRole.value != SessionRole.RECEIVER) return
+      when (event) {
+        is SignalingEvent.MessageReceived -> {
+          when (val msg = event.message) {
+            is SignalingMessage.Hello -> {
+              _remotePeerName.value = msg.deviceName
+              signalingServer.send(
+                SignalingMessage.Hello(
+                  deviceName = activeSettings.deviceName,
+                  role = "receiver",
+                ),
+              )
+            }
+            is SignalingMessage.Offer -> {
+              _remotePeerName.value = msg.senderName
+              _streamStats.value =
+                _streamStats.value.copy(
+                  width = msg.width,
+                  height = msg.height,
+                  fps = msg.fps,
+                  targetBitrateMbps = msg.targetBitrateMbps,
+                )
+              transitionState(ConnectionEvent.StartConnecting)
+              prepareReceiverPeerAndAnswerLocked(sessionId, msg)
+            }
+            is SignalingMessage.IceCandidate -> {
+              peerConnectionManager.addRemoteIceCandidate(
+                IceCandidate(msg.sdpMid, msg.sdpMLineIndex, msg.candidate),
+              )
+            }
+            is SignalingMessage.StreamMetadata -> {
+              _streamStats.value =
+                _streamStats.value.copy(
+                  width = msg.width,
+                  height = msg.height,
+                  fps = msg.fps,
+                  targetBitrateMbps = msg.targetBitrateMbps,
+                  codec = msg.codec,
+                  fallbackTier = msg.fallbackTier,
+                )
+            }
+            is SignalingMessage.Disconnect -> {
+              Log.i(TAG, "Sender disconnected [$sessionId]: ${msg.reason}")
+              resetReceiverForNextSenderLocked(sessionId)
+            }
+            is SignalingMessage.Ping -> {
+              signalingServer.send(SignalingMessage.Pong(msg.timestampMs))
+            }
+            else -> Unit
+          }
+        }
+        is SignalingEvent.PeerDisconnected -> {
+          resetReceiverForNextSenderLocked(sessionId)
+        }
+        is SignalingEvent.Error -> failSessionLocked(event.message, null)
+      }
+    }
+  }
+
+  private suspend fun prepareReceiverPeerAndAnswerLocked(
+    sessionId: String,
+    offer: SignalingMessage.Offer,
+  ) {
+    runCatching {
+      _remoteVideoTrack.value = null
+      val epoch =
+        peerConnectionManager.createPeerConnection(
+          settings = activeSettings,
+          callbacks =
+            object : PeerConnectionCallbacks {
+              override fun onIceCandidateGenerated(sessionEpoch: Long, candidate: IceCandidate) {
+                if (sessionEpoch != currentPcEpoch) return
+                scope.launch {
+                  signalingServer.send(
+                    SignalingMessage.IceCandidate(
+                      sdpMid = candidate.sdpMid,
+                      sdpMLineIndex = candidate.sdpMLineIndex,
+                      candidate = candidate.sdp,
+                    ),
+                  )
+                }
               }
-            }
-          },
-      )
+
+              override fun onConnectionStateChanged(
+                sessionEpoch: Long,
+                state: PeerConnection.PeerConnectionState,
+              ) {
+                if (sessionEpoch != currentPcEpoch) return
+                scope.launch {
+                  handlePeerConnectionState(sessionId, sessionEpoch, state, isSender = false)
+                }
+              }
+
+              override fun onRemoteVideoTrackReceived(sessionEpoch: Long, videoTrack: VideoTrack?) {
+                if (sessionEpoch != currentPcEpoch) return
+                _remoteVideoTrack.value = videoTrack
+                if (videoTrack != null) {
+                  transitionState(ConnectionEvent.StreamStarted)
+                }
+              }
+            },
+        )
+      currentPcEpoch = epoch
 
       peerConnectionManager.setRemoteDescription(
         SessionDescription(SessionDescription.Type.OFFER, offer.sdp),
@@ -436,144 +539,180 @@ class ScreenBridgeWebRtcEngine(
           receiverName = activeSettings.deviceName,
         ),
       )
-      startStatsLoop(isSender = false)
+      startStatsLoop(sessionId = sessionId, isSender = false)
     }.onFailure { err ->
-      Log.e(TAG, "Receiver failed to handle WebRTC offer", err)
-      failSession(err.message ?: "Failed to answer incoming stream")
+      failSessionLocked(err.message ?: "Failed to answer incoming stream", err)
     }
   }
 
-  private fun resetReceiverForNextSender() {
+  private suspend fun resetReceiverForNextSenderLocked(sessionId: String) {
+    if (sessionId != currentSessionId || _activeRole.value != SessionRole.RECEIVER) return
+    _remoteVideoTrack.value = null
     statsJob?.cancel()
     statsJob = null
+    currentPcEpoch = 0L
     peerConnectionManager.closeSessionResources()
-    _remoteVideoTrack.value = null
     _remotePeerName.value = null
-    if (_activeRole.value == SessionRole.RECEIVER) {
-      _connectionState.value = ConnectionState.SEARCHING
-    }
+    _connectionState.value = ConnectionState.SEARCHING
+    logDiagnostics("Receiver reset and waiting for next Sender", _streamStats.value)
   }
 
-  private fun handlePeerConnectionState(
+  private suspend fun handlePeerConnectionState(
+    sessionId: String,
+    sessionEpoch: Long,
     state: PeerConnection.PeerConnectionState,
     isSender: Boolean,
   ) {
-    when (state) {
-      PeerConnection.PeerConnectionState.CONNECTING -> transitionState(ConnectionEvent.StartConnecting)
-      PeerConnection.PeerConnectionState.CONNECTED -> {
-        if (isSender) {
-          transitionState(ConnectionEvent.StreamStarted)
-        } else if (_remoteVideoTrack.value != null) {
-          transitionState(ConnectionEvent.StreamStarted)
-        } else {
-          transitionState(ConnectionEvent.PeerConnected)
+    sessionMutex.withLock {
+      if (sessionId != currentSessionId || sessionEpoch != currentPcEpoch) return
+      when (state) {
+        PeerConnection.PeerConnectionState.CONNECTING -> transitionState(ConnectionEvent.StartConnecting)
+        PeerConnection.PeerConnectionState.CONNECTED -> {
+          if (isSender || _remoteVideoTrack.value != null) {
+            transitionState(ConnectionEvent.StreamStarted)
+          } else {
+            transitionState(ConnectionEvent.PeerConnected)
+          }
+          logDiagnostics("PeerConnection CONNECTED", _streamStats.value)
         }
-      }
-      PeerConnection.PeerConnectionState.DISCONNECTED,
-      PeerConnection.PeerConnectionState.CLOSED -> {
-        if (_activeRole.value == SessionRole.RECEIVER) {
-          resetReceiverForNextSender()
-        } else if (_activeRole.value == SessionRole.SENDER) {
-          scope.launch { stopSessionInternal(sendDisconnect = false) }
+        PeerConnection.PeerConnectionState.DISCONNECTED,
+        PeerConnection.PeerConnectionState.CLOSED -> {
+          if (_activeRole.value == SessionRole.RECEIVER) {
+            resetReceiverForNextSenderLocked(sessionId)
+          } else if (_activeRole.value == SessionRole.SENDER) {
+            stopSessionInternalLocked(sendDisconnect = false)
+          }
         }
+        PeerConnection.PeerConnectionState.FAILED -> {
+          failSessionLocked("WebRTC peer connection failed", null)
+        }
+        PeerConnection.PeerConnectionState.NEW -> Unit
       }
-      PeerConnection.PeerConnectionState.FAILED -> {
-        failSession("WebRTC peer connection failed")
-      }
-      PeerConnection.PeerConnectionState.NEW -> Unit
     }
   }
 
-  private fun startStatsLoop(isSender: Boolean) {
+  private fun startStatsLoop(sessionId: String, isSender: Boolean) {
     statsJob?.cancel()
     statsJob =
       scope.launch {
-        while (isActive) {
+        while (isActive && sessionId == currentSessionId) {
           delay(STATS_POLL_INTERVAL_MS)
+          if (sessionId != currentSessionId) break
           val profile = currentProfile
           val targetMbps = profile?.targetBitrateMbps ?: activeSettings.maxVideoBitrateMbps
           val tier = profile?.tierIndex ?: _streamStats.value.fallbackTier
-          val stats = peerConnectionManager.collectStreamStats(isSender, tier, targetMbps)
-          if (stats != null) {
+          val stats = peerConnectionManager.collectStreamStats(isSender, tier, targetMbps, sessionId)
+          if (stats != null && sessionId == currentSessionId) {
             _streamStats.value = stats
+            statsSampleCounter++
+            if (statsSampleCounter % 5 == 0) {
+              logDiagnostics("Periodic telemetry", stats)
+            }
             if (isSender && activeSettings.adaptiveFallbackEnabled && profile != null) {
-              evaluateAdaptiveFallback(profile, stats)
+              evaluateAdaptiveQuality(sessionId, profile, stats)
             }
           }
         }
       }
   }
 
-  private suspend fun evaluateAdaptiveFallback(profile: StreamingProfile, stats: StreamStats) {
-    if (ResolutionFallbackPolicy.shouldStepDown(stats.packetLossPercent, stats.rttMs)) {
-      consecutivePoorSamples++
-      consecutiveHealthySamples = 0
-      if (consecutivePoorSamples >= 2) {
-        consecutivePoorSamples = 0
-        val next = ResolutionFallbackPolicy.stepDown(profile)
-        if (next != null && peerConnectionManager.updateCaptureProfile(next)) {
-          currentProfile = next
+  private suspend fun evaluateAdaptiveQuality(
+    sessionId: String,
+    profile: StreamingProfile,
+    stats: StreamStats,
+  ) {
+    val controller = qualityController ?: return
+    val decision =
+      controller.evaluate(
+        current = profile,
+        packetLossPercent = stats.packetLossPercent,
+        rttMs = stats.rttMs,
+        actualFps = stats.fps,
+        nowMs = System.currentTimeMillis(),
+      )
+
+    when (decision) {
+      AdaptationDecision.Hold -> Unit
+      is AdaptationDecision.AdjustBitrateOnly -> {
+        if (sessionId == currentSessionId && peerConnectionManager.updateBitrateOnly(decision.profile)) {
+          currentProfile = decision.profile
+          logDiagnostics("Adaptive bitrate: ${decision.reason}", stats)
+        }
+      }
+      is AdaptationDecision.ChangeResolution -> {
+        if (sessionId == currentSessionId && peerConnectionManager.updateCaptureProfile(decision.profile)) {
+          currentProfile = decision.profile
+          logDiagnostics("Adaptive resolution: ${decision.reason}", stats)
           signalingClient.send(
             SignalingMessage.StreamMetadata(
-              width = next.width,
-              height = next.height,
-              fps = next.fps,
-              targetBitrateMbps = next.targetBitrateMbps,
-              fallbackTier = next.tierIndex,
+              width = decision.profile.width,
+              height = decision.profile.height,
+              fps = decision.profile.fps,
+              targetBitrateMbps = decision.profile.targetBitrateMbps,
+              fallbackTier = decision.profile.tierIndex,
             ),
           )
         }
       }
-    } else if (ResolutionFallbackPolicy.shouldStepUp(stats.packetLossPercent, stats.rttMs)) {
-      consecutiveHealthySamples++
-      consecutivePoorSamples = 0
-      if (consecutiveHealthySamples >= 6) {
-        consecutiveHealthySamples = 0
-        val up =
-          ResolutionFallbackPolicy.stepUp(
-            current = profile,
-            ceilingWidth = activeSettings.resolutionPreset.width,
-            ceilingBitrateMbps = activeSettings.maxVideoBitrateMbps,
-          )
-        if (up != null && peerConnectionManager.updateCaptureProfile(up)) {
-          currentProfile = up
-          signalingClient.send(
-            SignalingMessage.StreamMetadata(
-              width = up.width,
-              height = up.height,
-              fps = up.fps,
-              targetBitrateMbps = up.targetBitrateMbps,
-              fallbackTier = up.tierIndex,
-            ),
-          )
-        }
-      }
-    } else {
-      consecutivePoorSamples = 0
-      consecutiveHealthySamples = 0
     }
   }
 
-  private fun failSession(message: String) {
-    _errorMessage.value = message
-    transitionState(ConnectionEvent.Fail)
+  private suspend fun failSessionLocked(message: String, cause: Throwable?) {
+    if (cause != null) {
+      Log.e(TAG, "Session error [role=${_activeRole.value} session=$currentSessionId]: $message", cause)
+    } else {
+      Log.e(TAG, "Session error [role=${_activeRole.value} session=$currentSessionId]: $message")
+    }
+    logDiagnostics("Session failed", _streamStats.value, reason = message)
+
+    _remoteVideoTrack.value = null
     statsJob?.cancel()
     statsJob = null
+    currentPcEpoch = 0L
+    activeSignalingConnId = 0L
+    signalingJob?.cancel()
+    signalingJob = null
+
+    _errorMessage.value = message
+    transitionState(ConnectionEvent.Fail)
+
     peerConnectionManager.closeSessionResources()
     signalingClient.disconnect()
     if (_activeRole.value == SessionRole.RECEIVER) {
       signalingServer.stop()
     }
-    _remoteVideoTrack.value = null
     _activeRole.value = SessionRole.NONE
+    currentProfile = null
+    qualityController?.reset()
+    qualityController = null
+    currentSessionId = ""
   }
 
   private fun transitionState(event: ConnectionEvent) {
     _connectionState.value = ConnectionStateMachine.transition(_connectionState.value, event)
   }
 
+  private fun logDiagnostics(eventLabel: String, stats: StreamStats, reason: String? = null) {
+    val runtime = Runtime.getRuntime()
+    val usedMb = (runtime.totalMemory() - runtime.freeMemory()) / (1024L * 1024L)
+    val maxMb = runtime.maxMemory() / (1024L * 1024L)
+    val nativeMb = Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)
+    val summary =
+      SessionDiagnostics.formatSummary(
+        role = _activeRole.value.name,
+        sessionId = currentSessionId,
+        state = _connectionState.value,
+        stats = stats,
+        heapUsedMb = usedMb,
+        heapMaxMb = maxMb,
+        nativeAllocatedMb = nativeMb,
+        reason = reason,
+      )
+    Log.i(TAG, "$eventLabel | $summary")
+  }
+
   companion object {
     private const val TAG = "ScreenBridge"
-    private const val STATS_POLL_INTERVAL_MS = 1_500L
+    private const val STATS_POLL_INTERVAL_MS = 2_000L
   }
 }
