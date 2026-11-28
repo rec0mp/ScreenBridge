@@ -25,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 sealed interface SignalingEvent {
   val connectionId: Long
@@ -46,15 +47,18 @@ object SignalingEventGuard {
 
 class SignalingServer {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val startMutex = Mutex()
   private val writeMutex = Mutex()
+  private val socketLock = Any()
   private val connectionIdSeq = AtomicLong(0L)
   private val activeConnectionId = AtomicLong(0L)
+  private val retiringJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
 
-  private var serverSocket: ServerSocket? = null
-  private var activeClientSocket: Socket? = null
-  private var activeWriter: BufferedWriter? = null
-  private var acceptJob: Job? = null
-  private var readJob: Job? = null
+  @Volatile private var serverSocket: ServerSocket? = null
+  @Volatile private var activeClientSocket: Socket? = null
+  @Volatile private var activeWriter: BufferedWriter? = null
+  @Volatile private var acceptJob: Job? = null
+  @Volatile private var readJob: Job? = null
 
   private val _isListening = MutableStateFlow(false)
   val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
@@ -70,76 +74,109 @@ class SignalingServer {
 
   suspend fun start(port: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
-      stop()
-      runCatching {
-        val server =
-          ServerSocket().apply {
-            reuseAddress = true
-            bind(InetSocketAddress(port))
+      startMutex.withLock {
+        stop()
+        awaitRetiringJobs()
+        runCatching {
+          val server =
+            ServerSocket().apply {
+              reuseAddress = true
+              bind(InetSocketAddress(port))
+            }
+          synchronized(socketLock) {
+            serverSocket = server
+            _isListening.value = true
           }
-        serverSocket = server
-        _isListening.value = true
-        Log.i(TAG, "SignalingServer listening on TCP port $port")
+          Log.i(TAG, "SignalingServer listening on TCP port $port")
 
-        acceptJob =
-          scope.launch {
-            while (isActive && !server.isClosed) {
-              val client =
-                runCatching { server.accept() }.getOrElse { error ->
-                  if (!server.isClosed && isActive) {
-                    Log.w(TAG, "SignalingServer accept ended: ${error.message}")
+          val job =
+            scope.launch {
+              while (isActive && !server.isClosed) {
+                val client =
+                  runCatching { server.accept() }.getOrElse { error ->
+                    if (!server.isClosed && isActive) {
+                      Log.w(TAG, "SignalingServer accept ended: ${error.message}")
+                    }
+                    break
                   }
-                  break
-                }
-              handleAcceptedClient(client)
+                handleAcceptedClient(server, client)
+              }
+            }
+          synchronized(socketLock) {
+            if (serverSocket === server) {
+              acceptJob = job
+            } else {
+              job.cancel()
             }
           }
-      }.onFailure { error ->
-        Log.e(TAG, "Failed to bind SignalingServer on port $port", error)
-        _isListening.value = false
+        }.onFailure { error ->
+          Log.e(TAG, "Failed to bind SignalingServer on port $port", error)
+          _isListening.value = false
+        }
       }
     }
 
-  private fun handleAcceptedClient(client: Socket) {
-    closeActiveClient(emitDisconnect = false)
-    val connId = connectionIdSeq.incrementAndGet()
-    val intentionallyClosed = AtomicBoolean(false)
-    activeConnectionId.set(connId)
-    activeClientSocket = client
-    client.tcpNoDelay = true
-    client.keepAlive = true
-    activeWriter = BufferedWriter(OutputStreamWriter(client.getOutputStream(), Charsets.UTF_8))
-    _isClientConnected.value = true
-    val remoteAddr = client.inetAddress?.hostAddress ?: "unknown"
-    Log.i(TAG, "SignalingServer accepted sender #$connId from $remoteAddr:${client.port}")
-
-    readJob =
-      scope.launch {
-        try {
-          val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
-          while (isActive && !client.isClosed && activeConnectionId.get() == connId) {
-            val line = reader.readLine() ?: break
-            SignalingCodec.decode(line)
-              .onSuccess { message ->
-                _events.tryEmit(SignalingEvent.MessageReceived(connId, message))
-              }
-              .onFailure { err ->
-                Log.w(TAG, "Ignoring malformed signaling message on #$connId: ${err.message}")
-              }
-          }
-        } catch (err: Exception) {
-          if (isActive && !client.isClosed && activeConnectionId.get() == connId) {
-            Log.w(TAG, "SignalingServer read error on #$connId: ${err.message}")
-          }
-        } finally {
-          if (activeConnectionId.get() == connId && !intentionallyClosed.get()) {
-            _isClientConnected.value = false
-            _events.tryEmit(
-              SignalingEvent.PeerDisconnected(connId, "Sender signaling socket closed"),
-            )
-          }
+  private suspend fun awaitRetiringJobs() {
+    val jobs = retiringJobs.toList()
+    if (jobs.isEmpty()) return
+    withTimeoutOrNull(2_000L) {
+      jobs.forEach { job ->
+        runCatching { job.join() }
+        if (job.isCompleted) {
+          retiringJobs.remove(job)
         }
       }
+    }
+  }
+
+  private fun handleAcceptedClient(ownerServer: ServerSocket, client: Socket) {
+    val connId: Long
+    val newReadJob: Job
+    synchronized(socketLock) {
+      if (serverSocket !== ownerServer || ownerServer.isClosed) {
+        runCatching { client.close() }
+        return
+      }
+      closeActiveClientLocked(emitDisconnect = false)
+      connId = connectionIdSeq.incrementAndGet()
+      activeConnectionId.set(connId)
+      activeClientSocket = client
+      client.tcpNoDelay = true
+      client.keepAlive = true
+      activeWriter = BufferedWriter(OutputStreamWriter(client.getOutputStream(), Charsets.UTF_8))
+      _isClientConnected.value = true
+      val remoteAddr = client.inetAddress?.hostAddress ?: "unknown"
+      Log.i(TAG, "SignalingServer accepted sender #$connId from $remoteAddr:${client.port}")
+
+      newReadJob =
+        scope.launch {
+          try {
+            val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
+            while (isActive && !client.isClosed && activeConnectionId.get() == connId) {
+              val line = reader.readLine() ?: break
+              SignalingCodec.decode(line)
+                .onSuccess { message ->
+                  _events.tryEmit(SignalingEvent.MessageReceived(connId, message))
+                }
+                .onFailure { err ->
+                  Log.w(TAG, "Ignoring malformed signaling message on #$connId: ${err.message}")
+                }
+            }
+          } catch (err: Exception) {
+            if (isActive && !client.isClosed && activeConnectionId.get() == connId) {
+              Log.w(TAG, "SignalingServer read error on #$connId: ${err.message}")
+            }
+          } finally {
+            if (activeConnectionId.get() == connId) {
+              _isClientConnected.value = false
+              _events.tryEmit(
+                SignalingEvent.PeerDisconnected(connId, "Sender signaling socket closed"),
+              )
+            }
+          }
+        }
+      readJob = newReadJob
+    }
   }
 
   suspend fun send(message: SignalingMessage): Boolean =
@@ -158,9 +195,12 @@ class SignalingServer {
       }
     }
 
-  private fun closeActiveClient(emitDisconnect: Boolean = false) {
+  private fun closeActiveClientLocked(emitDisconnect: Boolean = false) {
     val prevId = activeConnectionId.getAndSet(0L)
-    readJob?.cancel()
+    readJob?.let { job ->
+      if (!job.isCompleted) retiringJobs.add(job)
+      job.cancel()
+    }
     readJob = null
     runCatching { activeWriter?.close() }
     activeWriter = null
@@ -173,12 +213,17 @@ class SignalingServer {
   }
 
   fun stop() {
-    acceptJob?.cancel()
-    acceptJob = null
-    closeActiveClient(emitDisconnect = false)
-    runCatching { serverSocket?.close() }
-    serverSocket = null
-    _isListening.value = false
+    synchronized(socketLock) {
+      acceptJob?.let { job ->
+        if (!job.isCompleted) retiringJobs.add(job)
+        job.cancel()
+      }
+      acceptJob = null
+      closeActiveClientLocked(emitDisconnect = false)
+      runCatching { serverSocket?.close() }
+      serverSocket = null
+      _isListening.value = false
+    }
     Log.i(TAG, "SignalingServer stopped")
   }
 
@@ -189,13 +234,16 @@ class SignalingServer {
 
 class SignalingClient {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val connectMutex = Mutex()
   private val writeMutex = Mutex()
+  private val socketLock = Any()
   private val connectionIdSeq = AtomicLong(0L)
   private val activeConnectionId = AtomicLong(0L)
+  private val retiringJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
 
-  private var socket: Socket? = null
-  private var writer: BufferedWriter? = null
-  private var readJob: Job? = null
+  @Volatile private var socket: Socket? = null
+  @Volatile private var writer: BufferedWriter? = null
+  @Volatile private var readJob: Job? = null
 
   private val _isConnected = MutableStateFlow(false)
   val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
@@ -208,53 +256,78 @@ class SignalingClient {
 
   suspend fun connect(host: String, port: Int, timeoutMs: Int = 5_000): Result<Long> =
     withContext(Dispatchers.IO) {
-      disconnect()
-      runCatching {
-        val sock = Socket()
-        sock.connect(InetSocketAddress(host, port), timeoutMs)
-        sock.tcpNoDelay = true
-        sock.keepAlive = true
-        val connId = connectionIdSeq.incrementAndGet()
-        activeConnectionId.set(connId)
-        socket = sock
-        writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
-        _isConnected.value = true
-        Log.i(TAG, "SignalingClient connected #$connId to $host:$port")
+      connectMutex.withLock {
+        disconnect()
+        awaitRetiringJobs()
+        runCatching {
+          val sock = Socket()
+          sock.connect(InetSocketAddress(host, port), timeoutMs)
+          sock.tcpNoDelay = true
+          sock.keepAlive = true
+          val connId = connectionIdSeq.incrementAndGet()
+          synchronized(socketLock) {
+            activeConnectionId.set(connId)
+            socket = sock
+            writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
+            _isConnected.value = true
+          }
+          Log.i(TAG, "SignalingClient connected #$connId to $host:$port")
 
-        readJob =
-          scope.launch {
-            try {
-              val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-              while (isActive && !sock.isClosed && activeConnectionId.get() == connId) {
-                val line = reader.readLine() ?: break
-                SignalingCodec.decode(line)
-                  .onSuccess { message ->
-                    _events.tryEmit(SignalingEvent.MessageReceived(connId, message))
-                  }
-                  .onFailure { err ->
-                    Log.w(TAG, "Ignoring malformed receiver message on #$connId: ${err.message}")
-                  }
-              }
-            } catch (err: Exception) {
-              if (isActive && !sock.isClosed && activeConnectionId.get() == connId) {
-                Log.w(TAG, "SignalingClient read error on #$connId: ${err.message}")
-              }
-            } finally {
-              if (activeConnectionId.get() == connId) {
-                _isConnected.value = false
-                _events.tryEmit(
-                  SignalingEvent.PeerDisconnected(connId, "Receiver signaling socket closed"),
-                )
+          val job =
+            scope.launch {
+              try {
+                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                while (isActive && !sock.isClosed && activeConnectionId.get() == connId) {
+                  val line = reader.readLine() ?: break
+                  SignalingCodec.decode(line)
+                    .onSuccess { message ->
+                      _events.tryEmit(SignalingEvent.MessageReceived(connId, message))
+                    }
+                    .onFailure { err ->
+                      Log.w(TAG, "Ignoring malformed receiver message on #$connId: ${err.message}")
+                    }
+                }
+              } catch (err: Exception) {
+                if (isActive && !sock.isClosed && activeConnectionId.get() == connId) {
+                  Log.w(TAG, "SignalingClient read error on #$connId: ${err.message}")
+                }
+              } finally {
+                if (activeConnectionId.get() == connId) {
+                  _isConnected.value = false
+                  _events.tryEmit(
+                    SignalingEvent.PeerDisconnected(connId, "Receiver signaling socket closed"),
+                  )
+                }
               }
             }
+          synchronized(socketLock) {
+            if (activeConnectionId.get() == connId) {
+              readJob = job
+            } else {
+              job.cancel()
+            }
           }
-        connId
-      }.onFailure { error ->
-        Log.e(TAG, "SignalingClient failed to connect to $host:$port", error)
-        activeConnectionId.set(0L)
-        _isConnected.value = false
+          connId
+        }.onFailure { error ->
+          Log.e(TAG, "SignalingClient failed to connect to $host:$port", error)
+          activeConnectionId.set(0L)
+          _isConnected.value = false
+        }
       }
     }
+
+  private suspend fun awaitRetiringJobs() {
+    val jobs = retiringJobs.toList()
+    if (jobs.isEmpty()) return
+    withTimeoutOrNull(1_000L) {
+      jobs.forEach { job ->
+        runCatching { job.join() }
+        if (job.isCompleted) {
+          retiringJobs.remove(job)
+        }
+      }
+    }
+  }
 
   suspend fun send(message: SignalingMessage): Boolean =
     withContext(Dispatchers.IO) {
@@ -273,14 +346,19 @@ class SignalingClient {
     }
 
   fun disconnect() {
-    activeConnectionId.set(0L)
-    readJob?.cancel()
-    readJob = null
-    runCatching { writer?.close() }
-    writer = null
-    runCatching { socket?.close() }
-    socket = null
-    _isConnected.value = false
+    synchronized(socketLock) {
+      activeConnectionId.set(0L)
+      readJob?.let { job ->
+        if (!job.isCompleted) retiringJobs.add(job)
+        job.cancel()
+      }
+      readJob = null
+      runCatching { writer?.close() }
+      writer = null
+      runCatching { socket?.close() }
+      socket = null
+      _isConnected.value = false
+    }
   }
 
   companion object {
